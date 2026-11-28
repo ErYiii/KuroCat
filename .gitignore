@@ -18,3 +18,5 @@ android/app/src/main/assets/web/
 *.keystore
 *.apk
 *.aab
+# Local verification screenshots — not part of the shipped project
+docs/statusbar-preview/

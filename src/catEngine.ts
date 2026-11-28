@@ -19,6 +19,13 @@ export type TailKeyMode = 'smart' | 'custom' | 'edge' | 'off';
 
 export const DEFAULT_TAIL_KEY_IDS: readonly string[] = ['enter', 'space', 'bs', 'esc'];
 
+/** One decaying sample of the global cursor path, in logical canvas coordinates. */
+export interface CursorTrailPoint {
+  x: number;
+  y: number;
+  alpha: number;
+}
+
 export const TAIL_KEY_PRESETS = {
   office: {
     label: '回车空格',
@@ -231,6 +238,68 @@ const TAIL_PAT_WINDUP_GAP_MS = 260;
 // per keystroke flips the whole tail silhouette, so the blend factor is smoothed instead.
 const TAIL_CROSS_BLEND_RATE = 9;
 
+// ---- Compact status-bar glyph layout (own coordinate space, unit == 1) ----
+// The glyph is composed of a head, two front paws, a mini keyboard and a mouse.
+// The coordinate space is deliberately independent from logicalW / logicalH so
+// the desktop layout (spine curves, keyboard hit-testing, crop regions) is never
+// perturbed. It is painted on its own offscreen canvas, so the desktop window can
+// keep showing the full scene at the same time.
+const COMPACT_W = 100;
+const COMPACT_H = 104;
+/**
+ * Head: centred at (50, 34), 92 x 66 including both ears (top 1, chin 67).
+ * Width was widened 88 -> 92 to make the glyph fill the 88px tray icon more
+ * (ear-tip span ~86% -> ~90% of the icon) without growing the menu-bar height.
+ * Height is unchanged: the ear tips already sit at y=1, so growing `h` would
+ * clip them at the top of the offscreen canvas.
+ */
+const COMPACT_HEAD = { cx: 50, cy: 34, w: 92, h: 66 };
+/**
+ * Mini keyboard: centred at (58, 84), 80 x 34 (top edge 67 = the chin line).
+ * Shifted right from cx=42 so the white mouse can live on the LEFT of the deck
+ * in viewer space. Its left edge is now x=18, leaving room for the mouse
+ * (right edge x=16) at maximum drift. See COMPACT_MOUSE.
+ */
+const COMPACT_KB = { cx: 58, cy: 84, w: 80, h: 34 };
+/**
+ * White Magic Mouse — ALWAYS on the LEFT of the keyboard in VIEWER space.
+ * The cat faces the viewer, so its own RIGHT paw (viewer's left) rests on the
+ * mouse: the glyph mirrors the desktop scene. User-confirmed on 2026-11-28:
+ * the menu-bar mouse MUST appear on the viewer's left (cx=10 < deck left edge
+ * 18) and the cat's right paw is the one that reaches for it.
+ * Do NOT move it back to the right. See renderStatusbarCompact().
+ */
+const COMPACT_MOUSE = { cx: 10, cy: 88, w: 12, h: 18 };
+/**
+ * Front paws. The chin curve reaches y~66.6 at |x-50| = 16, so a paw box of
+ * 65.5..78.5 keeps its top edge tucked behind the head (layering) while ~11
+ * units of pad stay visible above the keyboard.
+ */
+const COMPACT_PAW_L = { cx: 72, cy: 70, w: 19, h: 13 };
+const COMPACT_PAW_R = { cx: 42, cy: 70, w: 19, h: 13 };
+/** Where the cat's right paw lands while the pointer is moving (on the viewer-left mouse). */
+const COMPACT_PAW_MOUSE = { cx: 12, cy: 84, w: 19, h: 13 };
+/**
+ * Bounding box of the ink plus a small safety margin so nothing touches the
+ * PNG border: ears start at y=1, the deck ends at y=101,
+ * whiskers now span x~1..99 (head widened), and the mouse reaches x=96.
+ * The taller of width/height drives the uniform scale in renderCompactGlyph();
+ * height (102) dominates, so we grow content rather than shrink this box.
+ */
+const COMPACT_INK = { x0: 1, y0: 0, x1: 97, y1: 102 };
+const COMPACT_INK_W = COMPACT_INK.x1 - COMPACT_INK.x0;
+const COMPACT_INK_H = COMPACT_INK.y1 - COMPACT_INK.y0;
+const COMPACT_INK_CX = COMPACT_W * 0.5;
+const COMPACT_INK_CY = COMPACT_H * 0.5;
+/** Offscreen compact canvas size (2x the 88px tray PNG for crisp Retina). */
+const COMPACT_CANVAS_SIZE = 176;
+/** A key press keeps the "typing" state alive for this long. */
+const COMPACT_TYPING_WINDOW_MS = 400;
+/** Typing-rate window used to pick idle / normal / turbo animation. */
+const COMPACT_KPS_WINDOW_MS = 600;
+/** Pointer movement within this window counts as "the mouse is being moved". */
+const COMPACT_POINTER_WINDOW_MS = 500;
+
 export class KuroCatEngine {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -246,12 +315,41 @@ export class KuroCatEngine {
   private gameActive = false;
   private kbCacheCanvas: HTMLCanvasElement | null = null;
   private kbCacheKey = '';
+  /** Offscreen canvas that carries the compact menu-bar glyph (own square). */
+  private compactCanvas: HTMLCanvasElement | null = null;
+  private compactCtx: CanvasRenderingContext2D | null = null;
+  /** performance.now() of the last completed render pass (staleness probe). */
+  public lastPresentAt = 0;
+  /**
+   * When the 3D engine owns the visible window the 2D canvas is hidden; the 2D
+   * loop then only exists to feed the compact tray glyph, so the desktop scene
+   * is skipped (it would be painted into an invisible canvas every frame).
+   */
+  public skipDesktopScene = false;
+  /** performance.now() of the last pointer movement (global or window-local). */
+  private lastPointerMoveAt = 0;
+  /** 0..1 eased blend of the cat's right paw: keyboard -> mouse (viewer-left). */
+  private compactMouseReach = 0;
+  /** Latched "fast typing" state; hysteresis avoids flicker at the threshold. */
+  private compactTurbo = false;
   private lastActionAt = 0;
   private lastAmbientAt = 0;
   private lastTime = 0;
   private elapsed = 0;
 
   public showKeyBubbles = true;
+  /** Status-bar mode feeds global gaze + cursor trail instead of window-local hover. */
+  public statusbarMode = false;
+  /**
+   * Compact status-bar glyph: draws ONLY the cat head + two front paws resting
+   * on a mini keyboard, using its own compact coordinate space.
+   *
+   * The menu-bar icon is capped at 18x18pt by macOS, so shrinking the whole
+   * desktop scene leaves the cat itself ~7pt wide. Rendering a head-only
+   * composition lets the head fill the icon width (~15pt), which reads as
+   * roughly twice as large at the same physical icon size.
+   */
+  public statusbarCompact = false;
   public privacyMode = false;
   public onAfterRender: (() => void) | null = null;
   public catBreed: CatBreed = 'black';
@@ -1068,6 +1166,8 @@ export class KuroCatEngine {
   private lastMouseMoveAt = -10000;
   private lastMouseNY = 0.5;
   private lastCursorEyeAt = -10000;
+  /** Short global-cursor trail used only by status-bar mode. */
+  private cursorTrail: CursorTrailPoint[] = [];
   private mouseBadges: Array<{
     id: number;
     label: string;
@@ -1328,6 +1428,70 @@ export class KuroCatEngine {
     this.directRafPrevMs = 0;
     this.lastRenderMs = 0;
     this.lastRenderPerfMs = 0;
+  }
+
+  /**
+   * Source rectangles (in canvas pixels) for the wide status-bar glyph: the cat
+   * on the left and the keyboard + mouse on the right.
+   *
+   * The desktop canvas is vertical (cat above keyboard) while the menu-bar glyph
+   * is horizontal, so the status-bar renderer samples these two areas separately
+   * and stitches them side by side. Rectangles are converted from layout space
+   * to canvas pixels with the same viewport transform the render pass uses, so
+   * sampling stays correct on Retina (dpr=2) and scaled windows.
+   */
+  public getStatusbarRegions(): {
+    cat: { x: number; y: number; w: number; h: number };
+    keyboard: { x: number; y: number; w: number; h: number };
+  } {
+    // Exact cat bounds (no padding): maximise 44/regionH so the cat is as large
+    // as possible without deforming, while the width still fully contains the
+    // ears and tail.
+    const catY0 = Math.max(0, this.catTopY);
+    const catY1 = Math.min(this.logicalH, this.catBaseY);
+    const catX0 = Math.max(0, this.catCenterX - this.catHeight * 0.58);
+    const catX1 = Math.min(this.logicalW, this.catCenterX + this.catHeight * 0.58);
+
+    const kbX0 = Math.max(
+      0,
+      Math.min(this.mouseBaseX - 36, this.kbCenterX - this.kbWidth / 2 - 16),
+    );
+    const kbX1 = Math.min(this.logicalW, this.kbCenterX + this.kbWidth / 2 + 8);
+    const kbY0 = Math.max(0, this.kbCenterY - this.kbHeight / 2 - 14);
+    const kbY1 = Math.min(this.logicalH, this.kbCenterY + this.kbHeight / 2 + 14);
+
+    const { offsetX, offsetY, uniformScale } = this.getViewportTransform();
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    const toCanvas = (x: number, y: number, w: number, h: number) => {
+      const x0 = Math.max(0, Math.min(cw, offsetX + x * uniformScale));
+      const y0 = Math.max(0, Math.min(ch, offsetY + y * uniformScale));
+      const x1 = Math.max(x0, Math.min(cw, offsetX + (x + w) * uniformScale));
+      const y1 = Math.max(y0, Math.min(ch, offsetY + (y + h) * uniformScale));
+      return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    };
+
+    return {
+      cat: toCanvas(catX0, catY0, catX1 - catX0, catY1 - catY0),
+      keyboard: toCanvas(kbX0, kbY0, kbX1 - kbX0, kbY1 - kbY0),
+    };
+  }
+
+  /**
+   * Drive exactly one animation update + render from an external timer.
+   *
+   * The status-bar renderer uses this while the desktop WebView is hidden and
+   * requestAnimationFrame is throttled. Stop the built-in loop with `stop()`
+   * first so this is the only source of animation frames.
+   */
+  public tickOnce(now: number = performance.now()): void {
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
+    this.lastTime = now;
+    this.lastRenderMs = now;
+    this.lastRenderPerfMs = now;
+    this.update(dt, now);
+    this.render();
+    this.onAfterRender?.();
   }
 
   public releaseCachedResources(): void {
@@ -2172,6 +2336,32 @@ export class KuroCatEngine {
     this.leftPaw.lastActiveAt = now;
   }
 
+  /**
+   * Status-bar only: feed the real global cursor position straight into the
+   * same normalized gaze source used by `onWindowCursor`, without touching
+   * pointer-hover state (the desktop window is hidden and emits no kuro-cursor).
+   */
+  public onGlobalGaze(nx: number, ny: number): void {
+    if (!this.statusbarMode) return;
+    const now = performance.now();
+    this.cursorRelX = Math.max(0, Math.min(1, nx));
+    this.cursorRelY = Math.max(0, Math.min(1, ny));
+    this.lastCursorEyeAt = now;
+    // Drives the compact glyph's "right paw reaches for the mouse" animation.
+    this.lastPointerMoveAt = now;
+
+    // Record a sparse cursor path: ~10 logical px of travel between samples,
+    // capped at 12 segments so the 44px tray glyph stays cheap to render.
+    const x = this.cursorRelX * this.logicalW;
+    const y = this.cursorRelY * this.logicalH;
+    const last = this.cursorTrail[this.cursorTrail.length - 1];
+    if (!last || Math.hypot(x - last.x, y - last.y) > 10) {
+      this.cursorTrail.push({ x, y, alpha: 1 });
+      if (this.cursorTrail.length > 12) this.cursorTrail.shift();
+    }
+    this.wakeAmbient(now);
+  }
+
   private getMouseButtonColors(): { left: string; right: string; middle: string } {
     const primary = this.customSkin
       ? this.customSkin.accentColor
@@ -2344,6 +2534,9 @@ export class KuroCatEngine {
     this.hasPointerPosition = hasPointerPosition;
     this.cursorRelX = relX;
     this.cursorRelY = relY;
+    // Window-local movement must animate the compact glyph exactly like the
+    // global hook does (both feed the same gaze + mouse-reach state).
+    this.lastPointerMoveAt = performance.now();
     this.cursorOverCat = effectiveOverCat;
 
     if (effectiveOverCat && !this.mouseLeftDown && !this.mouseRightDown) {
@@ -3478,11 +3671,54 @@ export class KuroCatEngine {
       s.alpha -= dt * 3.8;
     }
     paw.smears = paw.smears.filter((s) => s.alpha > 0.02);
+
+    // Status-bar cursor trail fades on the same simulation clock. Empty in
+    // desktop mode, so this loop costs nothing when the feature is off.
+    for (const point of this.cursorTrail) {
+      point.alpha -= dt * 2.2;
+    }
+    this.cursorTrail = this.cursorTrail.filter((point) => point.alpha > 0.02);
+  }
+
+  /** Bright, thick path that survives the 420x440 -> 44x44 tray downscale. */
+  private drawCursorTrail(ctx: CanvasRenderingContext2D): void {
+    if (!this.statusbarMode || this.cursorTrail.length < 2) return;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 12;
+    ctx.strokeStyle = '#5ff0ff';
+    ctx.shadowBlur = 10;
+    ctx.shadowColor = '#5ff0ff';
+    for (let i = 1; i < this.cursorTrail.length; i += 1) {
+      const previous = this.cursorTrail[i - 1];
+      const point = this.cursorTrail[i];
+      ctx.globalAlpha = Math.max(0, Math.min(1, point.alpha));
+      ctx.beginPath();
+      ctx.moveTo(previous.x, previous.y);
+      ctx.lineTo(point.x, point.y);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   // ---- High-fidelity true-scale rendering ----
 
+  /**
+   * Renders one frame.
+   *
+   * The desktop scene always goes to the visible canvas; the compact menu-bar
+   * glyph is composed on its own offscreen canvas afterwards, so the desktop pet
+   * and the tray icon can be shown at the same time.
+   */
   private render(): void {
+    this.renderDesktopScene();
+    if (this.statusbarCompact) this.renderCompactGlyph();
+    this.lastPresentAt = performance.now();
+  }
+
+  private renderDesktopScene(): void {
+    if (this.skipDesktopScene) return;
     const ctx = this.ctx;
     const cw = this.canvas.width;
     const ch = this.canvas.height;
@@ -3563,6 +3799,8 @@ export class KuroCatEngine {
         this.drawKeyBubbles(ctx);
         this.drawMouseBadges(ctx);
       }
+      // Draw last so the trail stays visible above sprite, keyboard and bubbles.
+      this.drawCursorTrail(ctx);
       ctx.restore();
       return;
     }
@@ -3617,6 +3855,706 @@ export class KuroCatEngine {
     if (this.showKeyBubbles && !this.privacyMode && peekP < 0.4) {
       this.drawKeyBubbles(ctx);
       this.drawMouseBadges(ctx);
+    }
+
+    // Draw last so the trail stays visible above cat, keyboard and bubbles.
+    this.drawCursorTrail(ctx);
+    ctx.restore();
+  }
+
+  // ---- Compact status-bar glyph (head + paws + mini deck + mouse) ----
+
+  /**
+   * Resolves the fur / eye / nose colours used by the compact glyph.
+   *
+   * Mirrors `drawCatBody()` + `drawEyes()` colour selection (custom skin first,
+   * then Ragdoll ivory, then the default black cat) so the tray icon keeps the
+   * user's cat identity.
+   */
+  private getCompactPalette(): {
+    fur: string;
+    outline: string;
+    earInner: string;
+    eyeTop: string;
+    eyeBottom: string;
+    pupil: string;
+    nose: string;
+    mouth: string;
+    whisker: string;
+    paw: string;
+    pawLine: string;
+    pawOutline: string;
+  } {
+    const skin = this.customSkin;
+    if (skin) {
+      return {
+        fur: skin.furColor,
+        outline: skin.outlineColor ?? skin.furSecondaryColor,
+        earInner: skin.earInnerColor ?? skin.furSecondaryColor,
+        eyeTop: skin.eyeColorTop,
+        eyeBottom: skin.eyeColorBottom,
+        pupil: skin.pupilColor,
+        nose: skin.noseColor ?? '#e8899b',
+        mouth: skin.mouthColor ?? skin.whiskerColor,
+        whisker: skin.whiskerColor,
+        paw: skin.pawColor,
+        pawLine: skin.armCreaseColor ?? skin.legLineColor,
+        pawOutline: skin.pawOutlineColor ?? skin.outlineColor ?? skin.furSecondaryColor,
+      };
+    }
+    if (this.catBreed === 'ragdoll') {
+      return {
+        fur: '#f7f5f0',
+        outline: '#5d5148',
+        earInner: '#f0b9c4',
+        eyeTop: '#2c5594',
+        eyeBottom: '#a3d2f2',
+        pupil: '#101624',
+        nose: '#e8a3ad',
+        mouth: '#5d5148',
+        whisker: '#9aa0ab',
+        paw: '#f7f5f0',
+        pawLine: '#b8b0a4',
+        pawOutline: '#a99e90',
+      };
+    }
+    if (this.catBreed === 'dafeiyu') {
+      // DaFeiYu is a sprite-based character; the compact glyph only needs a
+      // recognisable silhouette, so it borrows her navy hair + cyan eyes.
+      return {
+        fur: '#2b3550',
+        outline: '#8fa3c8',
+        earInner: '#e8a0b4',
+        eyeTop: '#1f6fd0',
+        eyeBottom: '#8fe0ff',
+        pupil: '#0b1220',
+        nose: '#e8a3ad',
+        mouth: '#c9d6ef',
+        whisker: '#aebcd8',
+        paw: '#2b3550',
+        pawLine: '#7e8fb5',
+        pawOutline: '#a9b8d6',
+      };
+    }
+    return {
+      fur: '#141314',
+      outline: '#5d5148',
+      earInner: '#6b5d54',
+      eyeTop: '#e2f56a',
+      eyeBottom: '#b9d92e',
+      pupil: '#0e0e10',
+      nose: '#e8899b',
+      mouth: '#cfcac0',
+      whisker: '#a9a49a',
+      paw: '#141314',
+      pawLine: '#9a8f85',
+      pawOutline: '#9a8f85',
+    };
+  }
+
+  /** Lazily creates the offscreen canvas that carries the compact glyph. */
+  private ensureCompactCanvas(): CanvasRenderingContext2D | null {
+    if (!this.compactCanvas) {
+      const offscreen = document.createElement('canvas');
+      offscreen.width = COMPACT_CANVAS_SIZE;
+      offscreen.height = COMPACT_CANVAS_SIZE;
+      this.compactCanvas = offscreen;
+      this.compactCtx = offscreen.getContext('2d');
+    }
+    return this.compactCtx;
+  }
+
+  /**
+   * Canvas the tray pipeline samples.
+   *
+   * In status-bar mode this is the dedicated square offscreen canvas (compact
+   * glyph); otherwise it is the visible desktop canvas.
+   */
+  public getStatusbarSourceCanvas(): HTMLCanvasElement {
+    if (this.statusbarCompact && this.ensureCompactCanvas() && this.compactCanvas) {
+      return this.compactCanvas;
+    }
+    return this.canvas;
+  }
+
+  /**
+   * Composes the compact menu-bar glyph on its own square offscreen canvas.
+   *
+   * The ink box (not the nominal 100x104 space) is fitted into the square and
+   * centred, so the tray PNG is filled edge to edge without stretching.
+   */
+  private renderCompactGlyph(): void {
+    const ctx = this.ensureCompactCanvas();
+    if (!ctx) return;
+    const size = COMPACT_CANVAS_SIZE;
+    ctx.clearRect(0, 0, size, size);
+    const scale = size / Math.max(COMPACT_INK_W, COMPACT_INK_H);
+    ctx.save();
+    ctx.translate(size * 0.5, size * 0.5);
+    ctx.scale(scale, scale);
+    ctx.translate(-COMPACT_INK_CX, -COMPACT_INK_CY);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    this.renderStatusbarCompact(ctx);
+    ctx.restore();
+  }
+
+  /**
+   * Paints the compact glyph in its own coordinate space.
+   *
+   * Layer order: keyboard -> mouse -> paws -> head -> speed lines -> key bubbles.
+   * The head is drawn after the paws so it overlaps their top edge, which reads
+   * as "lying on the keyboard".
+   */
+  private renderStatusbarCompact(ctx: CanvasRenderingContext2D): void {
+    const now = performance.now();
+
+    // Typing rate over the last 600 ms decides idle / typing / turbo.
+    let recentKeys = 0;
+    for (let i = this.recentKeyTimes.length - 1; i >= 0; i -= 1) {
+      if (now - this.recentKeyTimes[i] > COMPACT_KPS_WINDOW_MS) break;
+      recentKeys += 1;
+    }
+    const kps = recentKeys / (COMPACT_KPS_WINDOW_MS / 1000);
+    // Enter "turbo" at 8 keys/s, leave it only below 6.5 keys/s: a real burst
+    // hovers around the threshold and would otherwise flicker every frame.
+    this.compactTurbo = kps >= 8 || (this.compactTurbo && kps >= 6.5);
+    const turbo = this.compactTurbo;
+    const typing = kps >= 3;
+    // Faster alternation + bigger swing while typing fast.
+    const strikeHz = turbo ? 11 : 6.5;
+    const strikeAmp = turbo ? 1 : 0.68;
+    const phase = this.elapsed * strikeHz * Math.PI * 2;
+    let leftPress = 0;
+    let rightPress = 0;
+    if (typing) {
+      leftPress = Math.max(0, Math.sin(phase)) * strikeAmp;
+      rightPress = Math.max(0, -Math.sin(phase)) * strikeAmp;
+    }
+
+    // Pointer activity pulls the right paw onto the mouse, but a fast typing
+    // burst keeps both paws on the deck (that is what the user is looking at).
+    const pointerActive = now - this.lastPointerMoveAt < COMPACT_POINTER_WINDOW_MS;
+    const dt = Math.max(0.001, Math.min(0.05, this.lastDt));
+    const reachTarget = pointerActive && !turbo ? 1 : 0;
+    this.compactMouseReach += (reachTarget - this.compactMouseReach) * (1 - Math.exp(-9 * dt));
+    const reach = Math.max(0, Math.min(1, this.compactMouseReach));
+    // Pointer activity nudges the mouse sideways, but the drift is clamped so
+    // the mouse can NEVER cross to the right of the keyboard in viewer space:
+    //   deck left edge   = COMPACT_KB.cx - COMPACT_KB.w / 2 = 58 - 40 = 18
+    //   mouse right edge = COMPACT_MOUSE.cx + w/2 + |drift| = 10 + 6 + 1 = 17
+    // 17 < 18 even in the worst case, so the white mouse stays visibly on the
+    // LEFT at all times (typing, pointer drift, left paw reaching for it).
+    const mouseDriftX = pointerActive
+      ? Math.max(-1, Math.min(1, (this.cursorRelX - 0.5) * 2.6))
+      : 0;
+    const mouseDriftY = pointerActive ? Math.sin(this.elapsed * 7) * 0.7 : 0;
+
+    const breath = Math.sin(this.breathPhase);
+    const nod = turbo ? Math.sin(phase * 2) * 1.1 : 0;
+    const headBob = breath * 0.55 + (typing ? 0.7 : 0) + nod;
+    const gazeX = Math.max(-1, Math.min(1, this.eyeLookX));
+    // Keep the gaze swing modest: the head was widened to 92, so the whisker
+    // tips reach hw*1.068 = 49.1 from centre. With headCx <= 50+1.2 = 51.2 the
+    // furthest tip is x=100.3, still inside the offscreen canvas edge at x=101.
+    const headCx = COMPACT_HEAD.cx + gazeX * 1.2;
+    const headCy = COMPACT_HEAD.cy + headBob;
+
+    // 1) Keyboard deck (right; its left edge starts at x=18).
+    this.drawCompactKeyboard(ctx, COMPACT_KB.cx, COMPACT_KB.cy, COMPACT_KB.w, COMPACT_KB.h);
+    // 2) Mouse on the LEFT (centre x=10, right edge x=16), drawn behind the
+    //    cat's right paw (viewer's left) that may rest on it. VIEWER-SPACE: the cat
+    //    faces the viewer, so its own left side is the viewer's left — mouse
+    //    left, keyboard right, mirroring the desktop scene.
+    this.drawCompactMouse(
+      ctx,
+      COMPACT_MOUSE.cx + mouseDriftX,
+      COMPACT_MOUSE.cy + mouseDriftY,
+      COMPACT_MOUSE.w,
+      COMPACT_MOUSE.h,
+      reach,
+    );
+    // 3) Cat's LEFT paw (viewer's right) always types on the deck.
+    this.drawCompactPaw(
+      ctx,
+      COMPACT_PAW_L.cx,
+      COMPACT_PAW_L.cy,
+      COMPACT_PAW_L.w,
+      COMPACT_PAW_L.h,
+      leftPress,
+    );
+    // 4) Cat's RIGHT paw (viewer's left — nearest the viewer-left mouse) blends
+    //    between the deck and the mouse.
+    const rightX = COMPACT_PAW_R.cx + (COMPACT_PAW_MOUSE.cx - COMPACT_PAW_R.cx) * reach;
+    const rightY = COMPACT_PAW_R.cy + (COMPACT_PAW_MOUSE.cy - COMPACT_PAW_R.cy) * reach;
+    this.drawCompactPaw(
+      ctx,
+      rightX + mouseDriftX * reach,
+      rightY + mouseDriftY * reach,
+      COMPACT_PAW_R.w,
+      COMPACT_PAW_R.h,
+      rightPress * (1 - reach * 0.9),
+    );
+    // 5) Head last so it overlaps the paws' upper edge.
+    this.drawCompactHead(ctx, headCx, headCy, COMPACT_HEAD.w, COMPACT_HEAD.h);
+    // 6) Turbo speed lines (white, drawn over the dark cheeks so they read).
+    if (turbo) {
+      this.drawCompactSpeedLines(ctx, headCx, headCy, COMPACT_HEAD.w, COMPACT_HEAD.h);
+    }
+    // 7) Key bubble on top of everything.
+    this.drawCompactKeyBubble(ctx, now);
+  }
+
+  /**
+   * Draws the head-only cat face (ears, skull, eyes, nose, mouth, whiskers).
+   *
+   * The head box is `w x h` and includes both ears; the skull occupies the lower
+   * ~95% so the ears stay inside the box. Pupils track `eyeLookX` / `eyeLookY`,
+   * which are fed by both the global cursor (`onGlobalGaze`) and the window-local
+   * cursor (`onWindowCursor`).
+   */
+  private drawCompactHead(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    w: number,
+    h: number,
+  ): void {
+    const pal = this.getCompactPalette();
+    const hw = w * 0.5; // 44: box half width, ear tips reach it
+    const fw = hw * 0.955; // 42: face half width
+    const hh = h * 0.5; // 33
+    const cheekY = cy + hh * 0.27; // widest point of the face
+    const crownY = cy - hh * 0.55; // top of the skull dome
+    const chinY = cy + hh; // bottom of the chin
+    const earApexY = cy - hh; // ear tips touch the top of the box
+    const crownCtrlY = crownY + (cheekY - crownY) * 0.45;
+
+    // 1) Ears behind the skull so their bases are hidden by the fur.
+    for (const dir of [-1, 1] as const) {
+      const outerX = cx + dir * hw * 0.977;
+      const apexX = cx + dir * hw * 0.614;
+      const innerX = cx + dir * hw * 0.250;
+      const baseY = cheekY - hh * 0.27;
+      const innerBaseY = cheekY - hh * 0.49;
+
+      ctx.beginPath();
+      ctx.moveTo(outerX, baseY);
+      ctx.lineTo(apexX, earApexY);
+      ctx.lineTo(innerX, innerBaseY);
+      ctx.closePath();
+      ctx.fillStyle = pal.fur;
+      ctx.fill();
+      ctx.strokeStyle = pal.outline;
+      ctx.lineWidth = 1.9;
+      ctx.stroke();
+
+      // Inner ear: an inset triangle that still clears the dome. A light fill
+      // is what makes the ear readable once the glyph is 18pt wide.
+      ctx.beginPath();
+      ctx.moveTo(cx + dir * hw * 0.880, cheekY - hh * 0.455);
+      ctx.lineTo(cx + dir * hw * 0.614, cy - hh * 0.706);
+      ctx.lineTo(cx + dir * hw * 0.375, cheekY - hh * 0.775);
+      ctx.closePath();
+      ctx.fillStyle = pal.earInner;
+      ctx.fill();
+    }
+
+    // 2) Rounded pear-shaped skull: wide cheeks tapering into a soft chin.
+    ctx.beginPath();
+    ctx.moveTo(cx - fw, cheekY);
+    ctx.bezierCurveTo(cx - fw, crownCtrlY, cx - fw * 0.60, crownY, cx, crownY);
+    ctx.bezierCurveTo(cx + fw * 0.60, crownY, cx + fw, crownCtrlY, cx + fw, cheekY);
+    ctx.bezierCurveTo(cx + fw, cheekY + hh * 0.68, cx + fw * 0.56, chinY, cx, chinY);
+    ctx.bezierCurveTo(cx - fw * 0.56, chinY, cx - fw, cheekY + hh * 0.68, cx - fw, cheekY);
+    ctx.closePath();
+    ctx.fillStyle = pal.fur;
+    ctx.fill();
+    ctx.strokeStyle = pal.outline;
+    ctx.lineWidth = 2.1;
+    ctx.stroke();
+
+    // 3) Big round eyes with a gaze-following pupil.
+    //
+    // The tray glyph deliberately ignores `sleepAmount`: an 18pt icon cannot show
+    // a "sleeping" state readably, and a permanently closed eye made the cat look
+    // like it never tracks the pointer (the desktop pet may still be asleep).
+    // Blinks, squints and privacy mode are still honoured.
+    const blinkVal = this.isBlinking ? 1 - Math.abs(this.blinkProgress - 1) : 0;
+    const closedness = Math.max(
+      blinkVal,
+      Math.min(1, this.squintAmount * 0.9),
+      Math.min(1, this.privacyClose),
+    );
+    const eyeDX = w * 0.195; // 17.2
+    const eyeY = cy + hh * 0.10;
+    const eyeRX = w * 0.130; // 11.4
+    const eyeRY = h * 0.165; // 10.9
+    const gazeX = Math.max(-1, Math.min(1, this.eyeLookX));
+    const gazeY = Math.max(-1, Math.min(1, this.eyeLookY));
+
+    for (const dir of [-1, 1] as const) {
+      const ex = cx + dir * eyeDX;
+      ctx.save();
+      ctx.translate(ex, eyeY);
+
+      if (closedness > 0.5) {
+        // Content / sleepy closed eye: a single downward lash arc.
+        ctx.strokeStyle = pal.eyeBottom;
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(-eyeRX * 0.86, -1.0);
+        ctx.quadraticCurveTo(0, eyeRY * 0.30, eyeRX * 0.86, -1.0);
+        ctx.stroke();
+        ctx.restore();
+        continue;
+      }
+
+      const openRY = Math.max(1.6, eyeRY * (1 - closedness));
+
+      // Iris.
+      const iris = ctx.createLinearGradient(0, -openRY, 0, openRY);
+      iris.addColorStop(0, pal.eyeTop);
+      iris.addColorStop(1, pal.eyeBottom);
+      ctx.fillStyle = iris;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, eyeRX, openRY, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Pupil, clipped to the iris so it never bleeds outside the eye.
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, eyeRX, openRY, 0, 0, Math.PI * 2);
+      ctx.clip();
+
+      // Small pupils => a wide, clearly visible gaze swing at 18pt.
+      const pupilRX = Math.min(eyeRX - 2.2, eyeRX * 0.36);
+      const pupilRY = Math.min(openRY - 1.2, openRY * 0.50);
+      const maxTravelX = Math.max(2.0, eyeRX - pupilRX - 1.0);
+      const maxTravelY = Math.max(1.6, openRY - pupilRY - 0.8);
+      const px = gazeX * maxTravelX;
+      const py = gazeY * maxTravelY;
+
+      ctx.fillStyle = pal.pupil;
+      ctx.beginPath();
+      ctx.ellipse(px, py, pupilRX, pupilRY, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Catchlight keeps the eye readable at 18pt.
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+      ctx.beginPath();
+      ctx.arc(px - pupilRX * 0.5, py - pupilRY * 0.5, Math.max(1.2, pupilRX * 0.5), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Subtle rim so a dark iris still separates from dark fur.
+      ctx.strokeStyle = 'rgba(20, 19, 20, 0.55)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, eyeRX, openRY, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 4) Nose (small triangle) sitting clear of the eye line.
+    const noseY = cy + hh * 0.62;
+    ctx.beginPath();
+    ctx.moveTo(cx - hw * 0.082, noseY - 1.5);
+    ctx.lineTo(cx + hw * 0.082, noseY - 1.5);
+    ctx.lineTo(cx, noseY + 3.4);
+    ctx.closePath();
+    ctx.fillStyle = pal.nose;
+    ctx.fill();
+
+    // 5) Short "w" mouth.
+    ctx.strokeStyle = pal.mouth;
+    ctx.lineWidth = 1.7;
+    ctx.beginPath();
+    ctx.moveTo(cx, noseY + 3.2);
+    ctx.quadraticCurveTo(cx - hw * 0.06, noseY + 8.0, cx - hw * 0.16, noseY + 4.4);
+    ctx.moveTo(cx, noseY + 3.2);
+    ctx.quadraticCurveTo(cx + hw * 0.06, noseY + 8.0, cx + hw * 0.16, noseY + 4.4);
+    ctx.stroke();
+
+    // 6) Two whiskers per side. The cheeks stay wide down to the chin, so the
+    //    tips must reach past the face edge (hw * 1.068 = 47) to read at 18pt.
+    ctx.strokeStyle = pal.whisker;
+    ctx.lineWidth = 1.25;
+    for (const dir of [-1, 1] as const) {
+      const rootX = cx + dir * hw * 0.52;
+      const tipX = cx + dir * hw * 1.068;
+      ctx.beginPath();
+      ctx.moveTo(rootX, cy + hh * 0.52);
+      ctx.lineTo(tipX, cy + hh * 0.36);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(rootX, cy + hh * 0.66);
+      ctx.lineTo(tipX, cy + hh * 0.74);
+      ctx.stroke();
+    }
+  }
+
+  /**
+   * Turbo-typing motion lines. Drawn over the dark cheeks (the glyph has no room
+   * outside the head) so white strokes stay legible.
+   */
+  private drawCompactSpeedLines(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    w: number,
+    h: number,
+  ): void {
+    const hw = w * 0.5;
+    const hh = h * 0.5;
+    const eyeY = cy + hh * 0.10;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.lineWidth = 1.5;
+    for (const dir of [-1, 1] as const) {
+      for (let i = 0; i < 3; i += 1) {
+        const wobble = Math.sin(this.elapsed * 26 + i * 1.7) * 0.9;
+        const y0 = eyeY - 7.5 + i * 6.4 + wobble;
+        const inner = hw * (0.62 + i * 0.045);
+        const outer = hw * 0.95;
+        ctx.beginPath();
+        ctx.moveTo(cx + dir * inner, y0);
+        ctx.lineTo(cx + dir * outer, y0 - 1.4);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  /**
+   * Draws one velvety front paw with three toe separators.
+   *
+   * @param press 0..1 keystroke amount; drops the paw 2 units and flattens it
+   *     slightly, mimicking a key strike.
+   */
+  private drawCompactPaw(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    w: number,
+    h: number,
+    press: number,
+  ): void {
+    const pal = this.getCompactPalette();
+    const p = Math.max(0, Math.min(1, press));
+    const rx = w * 0.5;
+    const ry = h * 0.5 * (1 - p * 0.16);
+    const dropY = p * 2;
+
+    ctx.save();
+    ctx.translate(cx, cy + dropY);
+
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fillStyle = pal.paw;
+    ctx.fill();
+    ctx.strokeStyle = pal.pawOutline;
+    ctx.lineWidth = 1.7;
+    ctx.stroke();
+
+    // Three short vertical toe separators across the top of the pad.
+    ctx.strokeStyle = pal.pawLine;
+    ctx.lineWidth = 1.15;
+    for (const t of [-1, 0, 1] as const) {
+      const tx = t * rx * 0.42;
+      ctx.beginPath();
+      ctx.moveTo(tx, -ry * 0.62);
+      ctx.lineTo(tx, -ry * 0.08);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  /**
+   * White Magic Mouse, always to the RIGHT of the deck in viewer space.
+   * Rendered as one smooth white pebble with no scroll wheel: the only internal
+   * marks are a soft top highlight and the front battery-cover seam, which is
+   * what makes it read as a Magic Mouse at 18pt rather than a generic oval.
+   * `reach` brightens the outline while the right paw is on it.
+   */
+  private drawCompactMouse(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    w: number,
+    h: number,
+    reach: number,
+  ): void {
+    const rx = w * 0.5;
+    const ry = h * 0.5;
+    ctx.save();
+    ctx.translate(cx, cy);
+
+    // Magic Mouse: one smooth white pebble with no scroll wheel. The only
+    // internal marks are a soft touch-surface highlight near the top and the
+    // battery-cover seam at the front, which keep it readable as a Magic Mouse
+    // rather than a generic oval.
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#fbfbf9';
+    ctx.fill();
+    ctx.strokeStyle = reach > 0.3 ? '#c9c9c1' : '#bcbcb2';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    // Touch surface: a soft highlight along the upper half.
+    ctx.beginPath();
+    ctx.ellipse(0, -ry * 0.26, rx * 0.60, ry * 0.40, 0, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.lineWidth = 1.0;
+    ctx.stroke();
+
+    // Battery-cover seam near the front edge.
+    ctx.beginPath();
+    ctx.moveTo(-rx * 0.55, ry * 0.44);
+    ctx.quadraticCurveTo(0, ry * 0.64, rx * 0.55, ry * 0.44);
+    ctx.strokeStyle = '#d6d6ce';
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  /**
+   * Draws the newest key bubble above the deck.
+   *
+   * The tray glyph is tiny, so a single 17x11 unit bubble with an 8 unit label is
+   * the smallest thing that still reads at 18pt. Its x follows the pressed key's
+   * position on the deck.
+   */
+  private drawCompactKeyBubble(ctx: CanvasRenderingContext2D, now: number): void {
+    if (!this.showKeyBubbles || this.privacyMode) return;
+    if (this.bubbles.length === 0) return;
+    const newest = this.bubbles[this.bubbles.length - 1];
+    const age = now - newest.createdAt;
+    if (age < 0 || age > newest.lifetime) return;
+
+    const label = newest.isSpace ? '␣' : newest.label;
+    if (!label) return;
+
+    // Map the desktop bubble x onto the compact deck's x range.
+    const deckLeft = COMPACT_KB.cx - COMPACT_KB.w * 0.5;
+    const desktopLeft = this.kbCenterX - this.kbWidth * 0.5;
+    const rel = Math.max(0, Math.min(1, (newest.targetX - desktopLeft) / Math.max(1, this.kbWidth)));
+    const bw = 17;
+    const bh = 11;
+    const bx = Math.max(deckLeft + bw * 0.5, Math.min(deckLeft + COMPACT_KB.w - bw * 0.5, deckLeft + rel * COMPACT_KB.w));
+    const by = 62;
+
+    const pop = Math.min(1, age / 90);
+    const fade = age > newest.lifetime * 0.7 ? Math.max(0, (newest.lifetime - age) / (newest.lifetime * 0.3)) : 1;
+    const scale = 0.75 + 0.25 * pop;
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, pop * fade));
+    ctx.translate(bx, by - (1 - pop) * 2);
+    ctx.scale(scale, scale);
+
+    // Bubble body.
+    this.roundRect(ctx, -bw * 0.5, -bh * 0.5, bw, bh, 3.2);
+    ctx.fillStyle = '#22242b';
+    ctx.fill();
+    ctx.strokeStyle = '#f2f0e8';
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+
+    // Tail pointing at the deck.
+    ctx.beginPath();
+    ctx.moveTo(-2.4, bh * 0.5 - 0.6);
+    ctx.lineTo(0, bh * 0.5 + 3.4);
+    ctx.lineTo(2.4, bh * 0.5 - 0.6);
+    ctx.closePath();
+    ctx.fillStyle = '#22242b';
+    ctx.fill();
+
+    // Label: 8 units for a single glyph, 7 for multi-character legends.
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `700 ${label.length >= 3 ? 6.6 : label.length === 2 ? 7.2 : 8.4}px "Segoe UI", system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, 0, 0.4);
+    ctx.restore();
+  }
+
+  /**
+   * Draws a simplified mechanical keyboard that stays legible at 78x34 units:
+   * a trapezoid chassis plus every keycap silhouette (no legends), with the
+   * Keychron red Esc / Enter accents preserved.
+   */
+  private drawCompactKeyboard(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    w: number,
+    h: number,
+  ): void {
+    const layout = getKeyboardLayout(this.keyboardLayout);
+    const isCatFacing = this.keyboardOrientation === 'cat';
+    const padX = 3;
+    const padY = 3;
+    const innerW = Math.max(1, w - padX * 2);
+    const innerH = Math.max(1, h - padY * 2);
+    const rowH = innerH / layout.totalRows;
+    const unitW = innerW / layout.totalUnits;
+    const gap = 0.6;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+
+    // Chassis: far edge slightly narrower than the near edge (3D perspective).
+    const topHalfW = (w * 0.94) * 0.5;
+    const botHalfW = (w * 1.00) * 0.5;
+    const halfH = h * 0.5;
+    ctx.beginPath();
+    ctx.moveTo(-topHalfW, -halfH);
+    ctx.lineTo(topHalfW, -halfH);
+    ctx.lineTo(botHalfW, halfH);
+    ctx.lineTo(-botHalfW, halfH);
+    ctx.closePath();
+    // Chassis: light aluminium deck, matching the user's white/silver
+    // Keychron K3 Max. A thin darker outline keeps the deck readable against a
+    // light menu bar without resorting to the old near-black shell.
+    ctx.fillStyle = '#dededa';
+    ctx.fill();
+    ctx.strokeStyle = '#c3c3ba';
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+
+    // Keycaps, re-projected for cat-facing / viewer-facing orientation.
+    for (const key of layout.keys) {
+      const rowY = key.rowY ?? key.row;
+      const rowSpan = key.rowSpan ?? 1;
+      const screenRowTop = isCatFacing ? layout.totalRows - (rowY + rowSpan) : rowY;
+      const screenUStart = isCatFacing
+        ? layout.totalUnits - (key.uStart + key.uWidth)
+        : key.uStart;
+
+      const rowCenterFrac = (screenRowTop + rowSpan * 0.5) / layout.totalRows;
+      const depthScale = 0.95 + rowCenterFrac * 0.07;
+      const kx = (-innerW * 0.5 + screenUStart * unitW + gap * 0.5) * depthScale;
+      const kw = key.uWidth * unitW * depthScale - gap;
+      const ky = -innerH * 0.5 + screenRowTop * rowH + gap * 0.5;
+      const kh = rowSpan * rowH - gap;
+      if (kw <= 0.6 || kh <= 0.6) continue;
+
+      let topColor = '#f8f8f5';
+      if (key.accent === 'red') {
+        topColor = '#d92b2b';
+      } else if (key.accent === 'orange') {
+        topColor = '#f4a524';
+      } else if (key.accent === 'mod') {
+        topColor = '#efefeb';
+      }
+
+      ctx.fillStyle = topColor;
+      this.roundRect(ctx, kx, ky, kw, kh, Math.min(1.2, kh * 0.28));
+      ctx.fill();
     }
 
     ctx.restore();
@@ -5074,50 +6012,47 @@ export class KuroCatEngine {
       ctx.fillRect(-2.2, -1, 2.2, ry + 2);
     }
 
-    // Crisp horizontal palm-to-button seam & vertical center L/R split line
-    ctx.strokeStyle = 'rgba(42, 45, 52, 0.56)';
-    ctx.lineWidth = 1.25;
+    // Magic Mouse has no scroll wheel and no physical button split: the whole
+    // top is one continuous touch surface. Keep the palm-to-button seam very
+    // faint (it only darkens while a button is pressed) and drop the L/R
+    // legends entirely.
+    ctx.strokeStyle =
+      lPress > 0.12 || rPress > 0.12
+        ? 'rgba(42, 45, 52, 0.28)'
+        : 'rgba(42, 45, 52, 0.09)';
+    ctx.lineWidth = 0.9;
     ctx.beginPath();
     traceSeam();
     ctx.stroke();
 
-    ctx.strokeStyle = 'rgba(42, 45, 52, 0.66)';
-    ctx.lineWidth = 1.3;
+    // Touch-surface scroll hint: no wheel barrel, just a soft rounded patch that
+    // glows faintly while scrolling or middle-clicking.
+    if (mPress > 0.02) {
+      ctx.fillStyle = `rgba(120, 126, 136, ${(0.16 + 0.5 * Math.min(1, mPress)).toFixed(3)})`;
+      this.roundRect(ctx, -2.0, 5.4, 4.0, 8.0, 2.0);
+      ctx.fill();
+    }
+
+    // Battery-cover seam near the front edge — the signature Magic Mouse line.
     ctx.beginPath();
-    ctx.moveTo(0, 0.6);
-    ctx.lineTo(0, ry + 1);
-    ctx.stroke();
-
-    // Recessed scroll wheel housing + interactive wheel (middle click & scroll glow)
-    ctx.fillStyle = '#2d2f36';
-    this.roundRect(ctx, -2.5, 4.2, 5.0, 9.4, 2.5);
-    ctx.fill();
-
-    ctx.fillStyle = mPress > 0.12 ? colors.middle : '#6b6f78';
-    this.roundRect(ctx, -1.7, 5.0 + this.mouseMiddlePress * 0.8, 3.4, 7.6, 1.7);
-    ctx.fill();
-
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+    ctx.moveTo(-rx * 0.62, ry * 0.46);
+    ctx.quadraticCurveTo(0, ry * 0.68, rx * 0.62, ry * 0.46);
+    ctx.strokeStyle = 'rgba(42, 45, 52, 0.16)';
     ctx.lineWidth = 0.8;
-    ctx.beginPath();
-    ctx.moveTo(-1.0, 8.8 + this.mouseMiddlePress * 0.8);
-    ctx.lineTo(1.0, 8.8 + this.mouseMiddlePress * 0.8);
     ctx.stroke();
 
-    // Always draw upright crisp L / R button legends in unobstructed front tips!
-    ctx.font = '800 7.6px "Segoe UI", system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = lPress > 0.12 ? '#14161a' : 'rgba(72, 76, 86, 0.56)';
-    ctx.fillText('L', 7.4, 14.0 + lPress * 0.9);
-    ctx.fillStyle = rPress > 0.12 ? '#ffffff' : 'rgba(72, 76, 86, 0.56)';
-    ctx.fillText('R', -7.4, 14.0 + rPress * 0.9);
+    // Soft sheen across the palm area.
+    ctx.beginPath();
+    ctx.ellipse(0, -ry * 0.36, rx * 0.56, ry * 0.32, 0, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.lineWidth = 1.0;
+    ctx.stroke();
 
     ctx.restore(); // end mouse clip
 
-    // Crisp outer silhouette stroke
-    ctx.strokeStyle = '#2b2d34';
-    ctx.lineWidth = 1.5;
+    // Outer silhouette: soft grey edge instead of the old near-black rim.
+    ctx.strokeStyle = '#c6c6be';
+    ctx.lineWidth = 1.3;
     ctx.beginPath();
     ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
     ctx.stroke();
@@ -5196,6 +6131,10 @@ export class KuroCatEngine {
       } else if (key.accent === 'orange') {
         topColor = '#f4a524';
         sideColor = '#c27a10';
+      } else if (key.accent === 'red') {
+        // Keychron K3 Max signature accent: ESC + Enter keycaps.
+        topColor = '#d92b2b';
+        sideColor = '#a81c1c';
       } else if (key.accent === 'mod') {
         topColor = '#efefeb';
         sideColor = '#c7c9c3';
@@ -5203,7 +6142,7 @@ export class KuroCatEngine {
 
       // When overdrawing an animated key onto the cached base, paint the inner keybed strip behind it
       if (press > 0.01) {
-        targetCtx.fillStyle = '#d4d6d1';
+        targetCtx.fillStyle = '#c6c6c0';
         targetCtx.fillRect(x - 0.4, -innerH / 2 + screenRowTop * rowH + gap * 0.5 - 0.4, w + 0.8, h + 3.8);
       }
 
@@ -5253,7 +6192,7 @@ export class KuroCatEngine {
         targetCtx.font = `700 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
         targetCtx.fillStyle = press > 0.14 || isTailSelected
           ? '#111214'
-          : key.accent === 'orange'
+          : key.accent === 'orange' || key.accent === 'red'
             ? '#ffffff'
             : '#2c2f36';
         targetCtx.textAlign = 'center';
@@ -5295,19 +6234,19 @@ export class KuroCatEngine {
             cg.shadowBlur = 11;
             cg.shadowOffsetY = 5;
           }
-          cg.fillStyle = '#191a1e';
+          cg.fillStyle = '#b8b8b0';
           this.trapezoidPath(cg, topHalfW, botHalfW, -halfH + 3.5, halfH + 5.5, 6.5);
           cg.fill();
           cg.restore();
 
-          cg.fillStyle = '#24262c';
-          cg.strokeStyle = '#363840';
+          cg.fillStyle = '#dcdcd6';
+          cg.strokeStyle = '#b0b0a8';
           cg.lineWidth = 1.1;
           this.trapezoidPath(cg, topHalfW, botHalfW, -halfH, halfH, 6.5);
           cg.fill();
           cg.stroke();
 
-          cg.fillStyle = '#d4d6d1';
+          cg.fillStyle = '#c6c6c0';
           this.trapezoidPath(cg, topHalfW - 5, botHalfW - 5, -halfH + 4, halfH - 4, 3.5);
           cg.fill();
 
@@ -5337,19 +6276,19 @@ export class KuroCatEngine {
         ctx.shadowBlur = 0; /* perf: no per-frame blur */
         ctx.shadowOffsetY = 5;
       }
-      ctx.fillStyle = '#191a1e';
+      ctx.fillStyle = '#b8b8b0';
       this.trapezoidPath(ctx, topHalfW, botHalfW, -halfH + 3.5, halfH + 5.5, 6.5);
       ctx.fill();
       ctx.restore();
 
-      ctx.fillStyle = '#24262c';
+      ctx.fillStyle = '#dcdcd6';
       ctx.strokeStyle = pickerAccentTop;
       ctx.lineWidth = 2.0;
       this.trapezoidPath(ctx, topHalfW, botHalfW, -halfH, halfH, 6.5);
       ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = '#d4d6d1';
+      ctx.fillStyle = '#c6c6c0';
       this.trapezoidPath(ctx, topHalfW - 5, botHalfW - 5, -halfH + 4, halfH - 4, 3.5);
       ctx.fill();
 

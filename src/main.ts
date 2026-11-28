@@ -20,6 +20,7 @@ import {
   type KeySpec,
 } from './keyboardLayout';
 import type { CollarColorId, KuroCatEngine3D } from './catEngine3d';
+import { createStatusbarRenderer, type StatusbarRenderer } from './statusbarRenderer';
 import {
   applyDomTranslations,
   isMacPlatform,
@@ -41,6 +42,7 @@ interface AppSettings {
   alwaysOnTop: boolean;
   clickThroughLocked: boolean;
   showKeyBubbles: boolean;
+  statusbarMode?: boolean;
   soundEnabled: boolean;
   typingSoundEnabled?: boolean;
   autostart: boolean;
@@ -205,6 +207,54 @@ engine.onDeepSleep = () => {
   void invoke('trim_idle_memory').catch(() => {});
 };
 
+// Status-bar mode is additive: the desktop pet stays visible and keeps its rAF
+// loop, while a timer samples a dedicated compact offscreen canvas into the tray
+// icon. Nothing is hidden, so the WebView is never throttled.
+let statusbarModeEnabled = false;
+const statusbarRenderer: StatusbarRenderer = createStatusbarRenderer({
+  engine,
+  // Wide glyph (cat + full keyboard + mouse); width drives the status item width.
+  width: 88,
+  height: 88,
+  intervalMs: 75,
+});
+
+function startDesktopEngine(): void {
+  engine.start();
+}
+
+function setStatusbarMode(enabled: boolean): void {
+  // Both the dedicated event and the settings payload can request the same
+  // transition; the guard keeps them from re-entering the enable/disable path.
+  if (statusbarModeEnabled === enabled) return;
+  statusbarModeEnabled = enabled;
+  engine.statusbarMode = enabled;
+  // Compact glyph: head + front paws only, so the cat head fills the 18pt menu
+  // bar icon instead of being shrunk together with the whole desktop scene.
+  engine.statusbarCompact = enabled;
+  if (enabled) {
+    // The desktop pet keeps rendering: statusbar mode only adds the tray glyph.
+    activateRenderEngine();
+    if (canvas.width < 8 || canvas.height < 8) engine.resize();
+    // Even with 3D on screen, the 2D engine must run (hidden canvas) because the
+    // compact glyph is composed from 2D state: gaze, paws, key bubbles.
+    startDesktopEngine();
+    statusbarRenderer.setEnabled(true);
+  } else {
+    statusbarRenderer.setEnabled(false);
+    // settings.renderMode was never mutated, so this restores the user's
+    // original 2D/3D choice (including a persisted 3d setting).
+    activateRenderEngine();
+    if (active3d) {
+      // The 2D engine was only running to feed the tray glyph.
+      engine.stop();
+    } else {
+      engine.resize();
+      startDesktopEngine();
+    }
+  }
+}
+
 // Lazy-loaded Three.js 3D engine (NEVER imported when user stays in 2D mode -> +0 MB overhead!)
 let engine3d: KuroCatEngine3D | null = null;
 let loading3dPromise: Promise<void> | null = null;
@@ -216,9 +266,40 @@ let active3d = false;
 let privacyActive = false;
 let gameActive = false;
 
+/**
+ * Agent companion target.
+ *
+ * With 3D on screen the controller drives the 3D engine, but the compact tray
+ * glyph is composed from 2D engine state. While status-bar mode is active the
+ * virtual key events are mirrored into the 2D engine so the tray icon shows the
+ * same typing animation (key bubbles + paw strikes) as the desktop pet.
+ */
+function agentCompanionTarget() {
+  const primary = active3d && engine3d ? engine3d : engine;
+  if (!statusbarModeEnabled || !active3d || !engine3d) return primary;
+  return new Proxy(primary as object, {
+    get(target, prop, receiver) {
+      if (prop === 'onKeyDown') {
+        return (vk: number, repeat: boolean) => {
+          engine.onKeyDown(vk, repeat);
+          (target as { onKeyDown: (vk: number, repeat: boolean) => void }).onKeyDown(vk, repeat);
+        };
+      }
+      if (prop === 'onKeyUp') {
+        return (vk: number) => {
+          engine.onKeyUp(vk);
+          (target as { onKeyUp: (vk: number) => void }).onKeyUp(vk);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  }) as typeof primary;
+}
+
 const agentCompanion = new AgentCompanionController({
   bubbleEl: agentBubbleEl,
-  getTarget: () => (active3d && engine3d ? engine3d : engine),
+  getTarget: agentCompanionTarget,
   is3DTarget: () => Boolean(active3d && engine3d),
   allowSound: () => settings.soundEnabled !== false,
 });
@@ -248,7 +329,7 @@ function bindCanvas3dListeners(el: HTMLCanvasElement): void {
         canvas3d.classList.add('hidden');
         canvas.classList.remove('hidden');
         engine.resize();
-        engine.start();
+        startDesktopEngine();
       }
       window.setTimeout(() => {
         if (wants3DNow() && !engine3d && !loading3dPromise) {
@@ -378,8 +459,9 @@ function activateRenderEngine(): void {
       engine3d?.stop();
       canvas3d.classList.add('hidden');
       canvas.classList.remove('hidden');
+      engine.skipDesktopScene = false;
       engine.resize();
-      engine.start();
+      startDesktopEngine();
       active3d = false;
     }
     schedule3dDisposeIf2D();
@@ -395,8 +477,15 @@ function activateRenderEngine(): void {
   if (engine3d) {
     syncEngine3DState();
     if (!active3d) {
-      engine.stop();
-      engine.releaseCachedResources();
+      // Status-bar mode needs the 2D engine even when 3D owns the visible window:
+      // it renders the compact tray glyph into a hidden canvas.
+      if (statusbarModeEnabled) {
+        engine.skipDesktopScene = true;
+        engine.start();
+      } else {
+        engine.stop();
+        engine.releaseCachedResources();
+      }
       canvas.classList.add('hidden');
       canvas3d.classList.remove('hidden');
       engine3d.resize();
@@ -434,8 +523,10 @@ function activateRenderEngine(): void {
         replaceCanvas3d();
         canvas3d.classList.add('hidden');
         canvas.classList.remove('hidden');
+        // The 2D canvas is visible again, so it must paint the desktop scene.
+        engine.skipDesktopScene = false;
         engine.resize();
-        engine.start();
+        startDesktopEngine();
       })
       .finally(() => {
         loading3dPromise = null;
@@ -1118,7 +1209,7 @@ async function triggerManualUpdateCheck(): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
-  engine.start();
+  startDesktopEngine();
 
   // Hide Windows-only desktop shortcut button on macOS
   if (/Mac/i.test(navigator.platform) || /Macintosh/i.test(navigator.userAgent)) {
@@ -1139,6 +1230,18 @@ async function bootstrap(): Promise<void> {
     ]);
     settings = loadedSettings;
     adminStatus = loadedAdmin;
+    // Defer restoration until the WebView has committed its first paint.
+    // Applying it inside bootstrap races the startup window-hide IPC and can
+    // freeze the UI before any frame is displayed. setTimeout (not rAF) is
+    // used because the window may already be hidden by Rust at this point.
+    if (loadedSettings.statusbarMode) {
+      window.setTimeout(() => {
+        // Re-read live settings: a fast tray toggle during the delay wins.
+        if (Boolean(settings.statusbarMode)) setStatusbarMode(true);
+      }, 100);
+    } else {
+      setStatusbarMode(false);
+    }
     lastKnownLockState = settings.clickThroughLocked;
     if (Array.isArray(loadedCats) && loadedCats.length > 0) {
       catList = loadedCats;
@@ -1273,7 +1376,11 @@ async function bootstrap(): Promise<void> {
   await listen<AppSettings>('kuro-settings', (ev) => {
     const prevLock = lastKnownLockState;
     const prevRenderMode = settings.renderMode;
+    const prevStatusbarMode = Boolean(settings.statusbarMode);
     settings = ev.payload;
+    if (Boolean(settings.statusbarMode) !== prevStatusbarMode) {
+      setStatusbarMode(Boolean(settings.statusbarMode));
+    }
     if (prevRenderMode === '2d' && settings.renderMode !== '2d') {
       webgl3dUnavailable = false;
     }
@@ -1293,6 +1400,15 @@ async function bootstrap(): Promise<void> {
         );
       }
     }
+  });
+
+  // Dedicated event keeps the renderer in sync even if a settings payload is
+  // delayed or emitted from a non-UI path (MCP, startup restoration).
+  // No feedback loop: setStatusbarMode() only touches local renderer state and
+  // never calls update_settings/apply_statusbar_mode on the Rust side, and the
+  // equality guard in setStatusbarMode() ignores duplicate payloads.
+  await listen<boolean>('kuro-statusbar-mode', (ev) => {
+    setStatusbarMode(Boolean(ev.payload));
   });
 
   await listen<CatSkinConfig[]>('kuro-cats', (ev) => {
@@ -1379,6 +1495,7 @@ async function bootstrap(): Promise<void> {
         }
         if (active3d && engine3d) engine3d.onKeyDown(p.vk, p.repeat);
         else engine.onKeyDown(p.vk, p.repeat);
+        if (statusbarModeEnabled && active3d) engine.onKeyDown(p.vk, p.repeat);
         break;
       case 'keyUp':
         if (!tailPickerOpen && settings.typingSoundEnabled) {
@@ -1386,6 +1503,8 @@ async function bootstrap(): Promise<void> {
         }
         if (active3d || tailPickerOpen) engine3d?.onKeyUp(p.vk);
         if (!active3d) {
+          engine.onKeyUp(p.vk);
+        } else if (statusbarModeEnabled) {
           engine.onKeyUp(p.vk);
         }
         break;
@@ -1401,6 +1520,10 @@ async function bootstrap(): Promise<void> {
         }
         if (active3d && engine3d) engine3d.onGlobalMouseMove(p.nx, p.ny);
         else engine.onGlobalMouseMove(p.nx, p.ny);
+        if (statusbarModeEnabled && active3d) engine.onGlobalMouseMove(p.nx, p.ny);
+        // The hidden window stops emitting kuro-cursor, so the global event is
+        // the only gaze source in status bar mode (2D canvas renders the icon).
+        if (statusbarModeEnabled) engine.onGlobalGaze(p.nx, p.ny);
         break;
       }
       case 'mouseDown':
@@ -1410,6 +1533,7 @@ async function bootstrap(): Promise<void> {
         }
         if (active3d && engine3d) engine3d.onMouseDown(p.button);
         else engine.onMouseDown(p.button);
+        if (statusbarModeEnabled && active3d) engine.onMouseDown(p.button);
         break;
       case 'mouseUp':
         if (p.button === 'left') {
@@ -1421,16 +1545,20 @@ async function bootstrap(): Promise<void> {
         }
         if (active3d && engine3d) engine3d.onMouseUp(p.button);
         else engine.onMouseUp(p.button);
+        if (statusbarModeEnabled && active3d) engine.onMouseUp(p.button);
         break;
       case 'mouseWheel':
         if (active3d && engine3d) engine3d.onMouseWheel();
         else engine.onMouseWheel();
+        if (statusbarModeEnabled && active3d) engine.onMouseWheel();
         break;
       case 'privacyTyping':
         if (active3d && engine3d) engine3d.onPrivacyTyping();
         else engine.onPrivacyTyping();
+        if (statusbarModeEnabled && active3d) engine.onPrivacyTyping();
         break;
     }
+    if (statusbarModeEnabled) statusbarRenderer.requestFrame();
   });
 
   await listen<boolean>('kuro-privacy', (ev) => {

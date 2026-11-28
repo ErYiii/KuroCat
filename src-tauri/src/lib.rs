@@ -10,6 +10,7 @@ mod macos_window;
 mod mcp;
 mod obs;
 mod privacy;
+mod statusbar;
 mod tray;
 mod updater;
 #[cfg(windows)]
@@ -385,6 +386,21 @@ pub fn is_pet_visible(app: &AppHandle) -> bool {
 }
 
 pub fn set_pet_visible(app: &AppHandle, visible: bool) {
+    // Status-bar mode owns the window's visibility in BOTH directions.
+    //
+    // The desktop cat and the menu-bar glyph are shown together, and hiding the
+    // window would make macOS throttle the WebView's DOM timers to 1 Hz, freezing
+    // the tray glyph on its last frame. So no other toggle (pause guard, OBS hide,
+    // live capture, MCP patches, tray show/hide) may reveal or hide it while the
+    // mode is active. try_state keeps this safe during very early startup.
+    if app
+        .try_state::<AppState>()
+        .map(|state| state.statusbar_mode.load(Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
     #[cfg(windows)]
     let on_top = app
         .state::<AppState>()
@@ -650,6 +666,7 @@ pub struct AppState {
     pub mcp_enabled: Arc<AtomicBool>,
     pub update_banner_open: Arc<AtomicBool>,
     pub paused_guard: Arc<AtomicBool>,
+    pub statusbar_mode: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
     pub peek_preview_edge: Arc<Mutex<String>>,
 }
@@ -950,6 +967,7 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, mut patch: AppSet
         prev_hide_pet,
         prev_live_enabled,
         prev_language,
+        prev_statusbar_mode,
     ) = {
         let s = state.settings.lock().unwrap();
         (
@@ -959,6 +977,7 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, mut patch: AppSet
             should_hide_desktop_pet(&s),
             s.live_capture_enabled,
             s.language.clone(),
+            s.statusbar_mode,
         )
     };
     if patch.autostart != prev_autostart {
@@ -1019,6 +1038,9 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, mut patch: AppSet
         sync_live_capture_window(&app, patch.live_capture_enabled, &patch.keyboard_layout);
     }
     tray::sync_checkmarks(&patch);
+    if patch.statusbar_mode != prev_statusbar_mode {
+        statusbar::apply_statusbar_mode(&app, patch.statusbar_mode);
+    }
     let _ = app.emit("kuro-settings", patch.clone());
     if patch.language != prev_language {
         tray::refresh_tray_language(&app);
@@ -5735,6 +5757,9 @@ pub fn run() {
     let mcp_enabled = Arc::new(AtomicBool::new(initial_settings.mcp_enabled));
     let update_banner_open = Arc::new(AtomicBool::new(false));
     let paused_guard = Arc::new(AtomicBool::new(false));
+    // Startup restoration is driven by persisted settings in setup(); keep the
+    // runtime flag at false until then so the first apply always takes effect.
+    let statusbar_mode = Arc::new(AtomicBool::new(false));
 
     let settings_for_setup = settings_arc.clone();
     let menu_for_setup = menu_open.clone();
@@ -5756,6 +5781,7 @@ pub fn run() {
             mcp_enabled,
             update_banner_open,
             paused_guard,
+            statusbar_mode,
             peek_edge: Arc::new(Mutex::new("none".to_string())),
             peek_preview_edge: Arc::new(Mutex::new("none".to_string())),
         })
@@ -5852,6 +5878,10 @@ pub fn run() {
             }
 
             tray::setup_tray(&handle, &s)?;
+            // Restore a persisted status-bar mode after the tray icon exists.
+            // The mode is additive now (desktop pet + menu-bar glyph), so there is
+            // no fullscreen watcher and no window-visibility side effect.
+            statusbar::apply_statusbar_mode(&handle, s.statusbar_mode);
             input_hook::start_global_hooks(handle.clone());
             privacy::start_password_privacy_watcher(
                 handle.clone(),
@@ -5956,6 +5986,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             get_resolved_locale,
+            statusbar::set_statusbar_icon,
             trim_idle_memory,
             get_cats,
             get_game_active,

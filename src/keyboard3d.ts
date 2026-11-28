@@ -300,11 +300,21 @@ function getKeycapAtlas(
     }
   }
 
-  const unique: Array<{ key: string; label: string; accent: 'base' | 'mod' | 'orange' }> = [];
+  const unique: Array<{
+    key: string;
+    label: string;
+    accent: 'base' | 'mod' | 'orange' | 'red';
+  }> = [];
   const seen = new Set<string>();
   for (const spec of keys) {
-    const accent: 'base' | 'mod' | 'orange' =
-      spec.accent === 'orange' ? 'orange' : spec.accent === 'mod' ? 'mod' : 'base';
+    const accent: 'base' | 'mod' | 'orange' | 'red' =
+      spec.accent === 'orange'
+        ? 'orange'
+        : spec.accent === 'red'
+          ? 'red'
+          : spec.accent === 'mod'
+            ? 'mod'
+            : 'base';
     const label = spec.id === 'space' ? '' : spec.id === 'esc' ? 'Esc' : spec.label;
     const tk = `${label}|${accent}`;
     if (!seen.has(tk)) {
@@ -313,14 +323,15 @@ function getKeycapAtlas(
     }
   }
 
-  // Place orange accent tiles on their own isolated bottom row so filtering never bleeds onto cream keys!
-  const nonOrange = unique.filter((u) => u.accent !== 'orange');
-  const orangeOnly = unique.filter((u) => u.accent === 'orange');
+  // Place accent tiles (orange + K3 Max red) on their own isolated bottom row so
+  // texture filtering never bleeds their colour onto the cream keys!
+  const nonAccent = unique.filter((u) => u.accent !== 'orange' && u.accent !== 'red');
+  const accentOnly = unique.filter((u) => u.accent === 'orange' || u.accent === 'red');
 
   const CELL = 96;
-  const cols = nonOrange.length <= 56 ? 8 : 12;
-  const nonOrangeRows = Math.ceil(nonOrange.length / cols);
-  const totalRows = Math.max(1, nonOrangeRows + (orangeOnly.length > 0 ? 1 : 0));
+  const cols = nonAccent.length <= 56 ? 8 : 12;
+  const nonAccentRows = Math.ceil(nonAccent.length / cols);
+  const totalRows = Math.max(1, nonAccentRows + (accentOnly.length > 0 ? 1 : 0));
   const atlasW = cols * CELL;
   const atlasH = totalRows * CELL;
 
@@ -335,7 +346,7 @@ function getKeycapAtlas(
   const PAD = 7.5;
 
   const paintTile = (
-    item: { key: string; label: string; accent: 'base' | 'mod' | 'orange' },
+    item: { key: string; label: string; accent: 'base' | 'mod' | 'orange' | 'red' },
     col: number,
     row: number,
   ) => {
@@ -343,7 +354,13 @@ function getKeycapAtlas(
     const oy = row * CELL;
 
     g.fillStyle =
-      item.accent === 'orange' ? '#f59b2e' : item.accent === 'mod' ? '#e6e4db' : '#f9f8f3';
+      item.accent === 'orange'
+        ? '#f59b2e'
+        : item.accent === 'red'
+          ? '#d92b2b'
+          : item.accent === 'mod'
+            ? '#e6e4db'
+            : '#f9f8f3';
     g.fillRect(ox, oy, CELL, CELL);
 
     // Sculpted concave PBT keycap sheen
@@ -360,7 +377,7 @@ function getKeycapAtlas(
       const len = item.label.length;
       const fontSize = len >= 4 ? 22 : len === 3 ? 26 : len === 2 ? 32 : 39;
       g.font = `700 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
-      g.fillStyle = item.accent === 'orange' ? '#ffffff' : '#2b2d34';
+      g.fillStyle = item.accent === 'orange' || item.accent === 'red' ? '#ffffff' : '#2b2d34';
       g.textAlign = 'center';
       g.textBaseline = 'middle';
       g.fillText(item.label, 0, 1.5);
@@ -375,15 +392,17 @@ function getKeycapAtlas(
     rects.set(item.key, [u0, v0, du, dv]);
   };
 
-  for (let i = 0; i < nonOrange.length; i++) {
-    paintTile(nonOrange[i], i % cols, Math.floor(i / cols));
+  for (let i = 0; i < nonAccent.length; i++) {
+    paintTile(nonAccent[i], i % cols, Math.floor(i / cols));
   }
-  if (orangeOnly.length > 0) {
-    const orangeRow = totalRows - 1;
-    g.fillStyle = '#f59b2e';
-    g.fillRect(0, orangeRow * CELL, atlasW, CELL);
-    for (let i = 0; i < orangeOnly.length; i++) {
-      paintTile(orangeOnly[i], i % cols, orangeRow);
+  if (accentOnly.length > 0) {
+    const accentRow = totalRows - 1;
+    // Neutral backdrop: each tile fully repaints its own cell, so a red tile
+    // sitting next to an orange tile stays crisp (no colour bleed).
+    g.fillStyle = '#f9f8f3';
+    g.fillRect(0, accentRow * CELL, atlasW, CELL);
+    for (let i = 0; i < accentOnly.length; i++) {
+      paintTile(accentOnly[i], i % cols, accentRow);
     }
   }
 
@@ -547,6 +566,7 @@ export class KeyboardAndMouse3D {
   private readonly sideColorBase = new THREE.Color('#dad7cd');
   private readonly sideColorMod = new THREE.Color('#c4c0b4');
   private readonly sideColorOrange = new THREE.Color('#c4741a');
+  private readonly sideColorRed = new THREE.Color('#a81c1c');
   private readonly whiteColor = new THREE.Color('#ffffff');
 
   private keys = new Map<string, KeyEntry3D>();
@@ -852,9 +872,12 @@ export class KeyboardAndMouse3D {
     const bezelGeo = makeRoundedSlabGeo(W - 0.014, D - 0.014, 0.014, 0.060, this.boardH - 0.008);
     const plateGeo = makeRoundedSlabGeo(W - 0.062, D - 0.062, 0.008, 0.044, this.boardH + 0.004);
     const chassisGeo = mergeStaticGeometries([
-      { geo: baseGeo, color: '#202229' },
-      { geo: bezelGeo, color: '#2c2f38' },
-      { geo: plateGeo, color: '#181a20' },
+      // Light aluminium deck to match the user's white/silver Keychron K3 Max.
+      // The base is a touch darker than the bezel so the side wall still reads
+      // as a solid slab under the keycaps.
+      { geo: baseGeo, color: '#c9c9c3' },
+      { geo: bezelGeo, color: '#e4e4de' },
+      { geo: plateGeo, color: '#b6b6b0' },
     ]);
     baseGeo.dispose();
     bezelGeo.dispose();
@@ -907,15 +930,23 @@ export class KeyboardAndMouse3D {
       sideInst.setMatrixAt(i, this.tmpMat);
       topInst.setMatrixAt(i, this.tmpMat);
 
-      const accent: 'base' | 'mod' | 'orange' =
-        spec.accent === 'orange' ? 'orange' : spec.accent === 'mod' ? 'mod' : 'base';
+      const accent: 'base' | 'mod' | 'orange' | 'red' =
+        spec.accent === 'orange'
+          ? 'orange'
+          : spec.accent === 'red'
+            ? 'red'
+            : spec.accent === 'mod'
+              ? 'mod'
+              : 'base';
       sideInst.setColorAt(
         i,
         accent === 'orange'
           ? this.sideColorOrange
-          : accent === 'mod'
-            ? this.sideColorMod
-            : this.sideColorBase,
+          : accent === 'red'
+            ? this.sideColorRed
+            : accent === 'mod'
+              ? this.sideColorMod
+              : this.sideColorBase,
       );
 
       const legendText = spec.id === 'space' ? '' : spec.id === 'esc' ? 'Esc' : spec.label;

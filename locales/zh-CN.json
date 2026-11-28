@@ -143,6 +143,7 @@
     "tooltip_admin": "KuroCat（管理员 · 游戏模式就绪）",
     "toggle_show": "显示 / 隐藏小黑猫",
     "pause_guard": "暂停监听并隐藏（游戏反作弊护航）",
+    "statusbar_mode": "状态栏模式（菜单栏动态猫咪）",
     "admin_ready": "✓ 已管理员运行（游戏键鼠就绪）",
     "admin_restart": "以管理员身份重启（捕获游戏键鼠）",
     "click_through_windows": "锁定鼠标穿透（按住 Alt 可临时操作）",

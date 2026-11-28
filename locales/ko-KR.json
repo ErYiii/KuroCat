@@ -143,6 +143,7 @@
     "tooltip_admin": "KuroCat (관리자 · 게임 입력 준비됨)",
     "toggle_show": "KuroCat 표시 / 숨기기",
     "pause_guard": "입력 감지 일시정지 및 숨기기 (안티치트 보호)",
+    "statusbar_mode": "상태 표시줄 모드(메뉴 막대의 살아있는 고양이)",
     "admin_ready": "✓ 관리자 권한으로 실행 중",
     "admin_restart": "관리자 권한으로 다시 시작 (게임 입력용)",
     "click_through_windows": "클릭 통과 잠금 (Alt 누르고 조작)",

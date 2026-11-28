@@ -206,6 +206,372 @@ pub fn frontmost_is_remote_desktop() -> bool {
     }
 }
 
+/// Returns the PID of the current frontmost macOS application (0 when unknown).
+/// Safe to call from a background thread; never panics.
+fn frontmost_application_pid() -> i32 {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    unsafe {
+        let Some(cls) = AnyClass::get(c"NSWorkspace") else {
+            return 0;
+        };
+        let ws: *mut AnyObject = msg_send![cls, sharedWorkspace];
+        if ws.is_null() {
+            return 0;
+        }
+        let app: *mut AnyObject = msg_send![ws, frontmostApplication];
+        if app.is_null() {
+            return 0;
+        }
+        let pid: i32 = msg_send![app, processIdentifier];
+        pid
+    }
+}
+
+/// Window-server / CoreGraphics helpers for fullscreen detection.
+///
+/// Uses raw `extern "C"` bindings (same precedent as `input_hook.rs`) because the
+/// `CGWindowListCopyWindowInfo` dictionary keys are not surfaced by the objc2 crates
+/// this project depends on. Every call is defensive: any failure degrades to `false`.
+///
+/// Status-bar mode no longer hides the desktop pet, so the fullscreen auto-exit
+/// watcher that used this module is gone. The helpers are kept (with their unit
+/// tests) as a ready-made building block; `allow(dead_code)` keeps `cargo check`
+/// clean until something calls them again.
+#[allow(dead_code)]
+mod fullscreen {
+    #![allow(dead_code)]
+
+    use std::ffi::c_void;
+
+    type CGDirectDisplayID = u32;
+    type CFIndex = isize;
+    type CFArrayRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFNumberRef = *const c_void;
+    type CFStringRef = *const c_void;
+
+    /// `kCGWindowListOptionOnScreenOnly` | `kCGWindowListExcludeDesktopElements`.
+    const WINDOW_LIST_OPTIONS: u32 = (1 << 0) | (1 << 4);
+    const NULL_WINDOW_ID: u32 = 0;
+    /// `kCFNumberSInt32Type`.
+    const CF_NUMBER_SINT32_TYPE: CFIndex = 3;
+    /// Allowed pixel drift when comparing a window to a display's full bounds.
+    const FULLSCREEN_TOLERANCE: f64 = 2.0;
+    /// Windows at or above this layer belong to system chrome (menu bar 24/25/26,
+    /// Dock, screen savers) and are never an app's content window. Real fullscreen
+    /// app windows were observed at layer 20, normal windows at layer 0, so the
+    /// candidate range is `0..MAX_NORMAL_LAYER`.
+    const MAX_NORMAL_LAYER: i32 = 24;
+    /// A window that covers at least this fraction of a display's width *and*
+    /// height counts as "nearly fullscreen". Only macOS's *native* fullscreen
+    /// (green button) should trigger this: such a window covers the whole display
+    /// (e.g. 1800x1169 on a 1800x1169 screen = 100%). A merely zoomed / maximised
+    /// window keeps the menu bar and is 96.3% tall (1800x1126), so the ratio is
+    /// deliberately above that to avoid cancelling status-bar mode by mistake.
+    const NEAR_FULL_COVERAGE_RATIO: f64 = 0.99;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct CgSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct CgRect {
+        origin: CgPoint,
+        size: CgSize,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+        fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CgRect) -> bool;
+        fn CGMainDisplayID() -> CGDirectDisplayID;
+        fn CGDisplayBounds(display: CGDirectDisplayID) -> CgRect;
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut CGDirectDisplayID,
+            display_count: *mut u32,
+        ) -> i32;
+
+        static kCGWindowOwnerPID: CFStringRef;
+        static kCGWindowBounds: CFStringRef;
+        static kCGWindowLayer: CFStringRef;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: CFIndex) -> *const c_void;
+        fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(number: CFNumberRef, the_type: CFIndex, value_ptr: *mut c_void) -> bool;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    /// Owns a `+1` CFArrayRef so it is always released, including on early return.
+    struct OwnedArray(CFArrayRef);
+
+    impl Drop for OwnedArray {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    fn read_sint32(value: *const c_void) -> Option<i32> {
+        if value.is_null() {
+            return None;
+        }
+        let mut out: i32 = 0;
+        let ok = unsafe {
+            CFNumberGetValue(
+                value,
+                CF_NUMBER_SINT32_TYPE,
+                &mut out as *mut i32 as *mut c_void,
+            )
+        };
+        if ok {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Full bounds (in global display points) of every active display.
+    fn active_display_bounds() -> Vec<CgRect> {
+        let mut bounds = Vec::new();
+        let mut ids = [0 as CGDirectDisplayID; 16];
+        let mut count: u32 = 0;
+        let err = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+        if err == 0 && count > 0 {
+            for &id in ids.iter().take((count as usize).min(ids.len())) {
+                bounds.push(unsafe { CGDisplayBounds(id) });
+            }
+        }
+        if bounds.is_empty() {
+            bounds.push(unsafe { CGDisplayBounds(CGMainDisplayID()) });
+        }
+        bounds
+    }
+
+    fn rect_covers(rect: &CgRect, screen: &CgRect) -> bool {
+        if rect.size.width < 1.0 || rect.size.height < 1.0 {
+            return false;
+        }
+        (rect.origin.x - screen.origin.x).abs() <= FULLSCREEN_TOLERANCE
+            && (rect.origin.y - screen.origin.y).abs() <= FULLSCREEN_TOLERANCE
+            && (rect.size.width - screen.size.width).abs() <= FULLSCREEN_TOLERANCE
+            && (rect.size.height - screen.size.height).abs() <= FULLSCREEN_TOLERANCE
+    }
+
+    /// True when `rect` fills at least `NEAR_FULL_COVERAGE_RATIO` of a display's
+    /// width and height. This is the *native fullscreen* signature (the window
+    /// covers the entire display, menu bar included) and is measured against
+    /// `CGDisplayBounds` so it stays callable from a background thread.
+    ///
+    /// A zoomed / maximised window that keeps the menu bar (96.3% tall) stays
+    /// below the ratio on purpose: it must not cancel status-bar mode.
+    fn rect_nearly_covers(rect: &CgRect, screen: &CgRect) -> bool {
+        if rect.size.width < 1.0 || rect.size.height < 1.0 {
+            return false;
+        }
+        if screen.size.width < 1.0 || screen.size.height < 1.0 {
+            return false;
+        }
+        // The window must sit on this display. Requiring it to contain the
+        // display's centre point rejects same-sized windows that actually belong
+        // to an adjacent display (whose bounds start exactly at this display's edge).
+        let center_x = screen.origin.x + screen.size.width / 2.0;
+        let center_y = screen.origin.y + screen.size.height / 2.0;
+        let contains_center = center_x >= rect.origin.x - FULLSCREEN_TOLERANCE
+            && center_x <= rect.origin.x + rect.size.width + FULLSCREEN_TOLERANCE
+            && center_y >= rect.origin.y - FULLSCREEN_TOLERANCE
+            && center_y <= rect.origin.y + rect.size.height + FULLSCREEN_TOLERANCE;
+        if !contains_center {
+            return false;
+        }
+        rect.size.width >= screen.size.width * NEAR_FULL_COVERAGE_RATIO
+            && rect.size.height >= screen.size.height * NEAR_FULL_COVERAGE_RATIO
+    }
+
+    /// True when `rect` either covers `screen` exactly or fills it almost
+    /// completely (native fullscreen; a menu-bar-keeping zoom is not enough).
+    fn rect_is_fullscreen(rect: &CgRect, screen: &CgRect) -> bool {
+        rect_covers(rect, screen) || rect_nearly_covers(rect, screen)
+    }
+
+    /// True when `layer` belongs to an application's content window rather than
+    /// to system chrome. Normal windows report layer 0 and real fullscreen
+    /// windows were observed at layer 20; the menu bar / Dock / panels sit at
+    /// layers 24-26 and the desktop lives on a large negative layer.
+    fn layer_is_app_content(layer: Option<i32>) -> bool {
+        match layer {
+            Some(value) => (0..MAX_NORMAL_LAYER).contains(&value),
+            None => false,
+        }
+    }
+
+    /// True when any app content window owned by `front_pid` fills an active
+    /// display — the signature of a native fullscreen (or zoomed) application.
+    ///
+    /// Candidate windows are those for which `layer_is_app_content` holds.
+    pub fn frontmost_pid_is_fullscreen(front_pid: i32) -> bool {
+        if front_pid <= 0 || front_pid == std::process::id() as i32 {
+            return false;
+        }
+        let screens = active_display_bounds();
+        if screens.is_empty() {
+            return false;
+        }
+
+        let windows = OwnedArray(unsafe {
+            CGWindowListCopyWindowInfo(WINDOW_LIST_OPTIONS, NULL_WINDOW_ID)
+        });
+        if windows.0.is_null() {
+            return false;
+        }
+
+        let count = unsafe { CFArrayGetCount(windows.0) };
+        for index in 0..count {
+            let info = unsafe { CFArrayGetValueAtIndex(windows.0, index) } as CFDictionaryRef;
+            if info.is_null() {
+                continue;
+            }
+            let Some(pid) = read_sint32(unsafe { CFDictionaryGetValue(info, kCGWindowOwnerPID) })
+            else {
+                continue;
+            };
+            if pid != front_pid {
+                continue;
+            }
+            // System chrome (menu bar, Dock, panels) sits at layer >= 24 and is
+            // ignored; app content windows (0) and fullscreen windows (20) pass.
+            let layer = read_sint32(unsafe { CFDictionaryGetValue(info, kCGWindowLayer) });
+            if !layer_is_app_content(layer) {
+                continue;
+            }
+            let bounds_dict =
+                unsafe { CFDictionaryGetValue(info, kCGWindowBounds) } as CFDictionaryRef;
+            if bounds_dict.is_null() {
+                continue;
+            }
+            let mut rect = CgRect::default();
+            if !unsafe { CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect) } {
+                continue;
+            }
+            if screens.iter().any(|screen| rect_is_fullscreen(&rect, screen)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn rect(x: f64, y: f64, width: f64, height: f64) -> CgRect {
+            CgRect {
+                origin: CgPoint { x, y },
+                size: CgSize { width, height },
+            }
+        }
+
+        /// The real primary display measured on the reporting machine.
+        fn primary() -> CgRect {
+            rect(0.0, 0.0, 1800.0, 1169.0)
+        }
+
+        #[test]
+        fn exact_display_bounds_is_fullscreen() {
+            assert!(rect_is_fullscreen(&primary(), &primary()));
+        }
+
+        #[test]
+        fn layer_20_fullscreen_window_is_fullscreen() {
+            // Observed while WorkBuddy was in native fullscreen: (0,0) 1800x1169.
+            assert!(rect_is_fullscreen(&rect(0.0, 0.0, 1800.0, 1169.0), &primary()));
+        }
+
+        #[test]
+        fn native_fullscreen_window_triggers_the_switch() {
+            // macOS native fullscreen (green button): the window covers the whole
+            // display, menu bar included. Must trigger the status-bar exit.
+            assert!(rect_is_fullscreen(&rect(0.0, 0.0, 1800.0, 1169.0), &primary()));
+            // Same window measured with a 1px sub-pixel drift must still count.
+            assert!(rect_is_fullscreen(&rect(0.0, 0.0, 1799.0, 1168.0), &primary()));
+        }
+
+        #[test]
+        fn zoomed_window_below_menu_bar_is_not_fullscreen() {
+            // Real "maximised" window: starts under the 43pt menu bar, 96.3% tall.
+            // This is NOT native fullscreen and must keep status-bar mode alive.
+            let zoomed = rect(0.0, 43.0, 1800.0, 1126.0);
+            assert!(!rect_is_fullscreen(&zoomed, &primary()));
+            assert!(!rect_nearly_covers(&zoomed, &primary()));
+            // Sanity check on the arithmetic behind the 0.99 threshold.
+            assert!((zoomed.size.height / primary().size.height - 0.963).abs() < 0.001);
+            assert!(zoomed.size.height / primary().size.height < NEAR_FULL_COVERAGE_RATIO);
+        }
+
+        #[test]
+        fn small_window_is_not_fullscreen() {
+            assert!(!rect_is_fullscreen(&rect(120.0, 200.0, 900.0, 700.0), &primary()));
+        }
+
+        #[test]
+        fn wide_but_short_window_is_not_fullscreen() {
+            // Full width but only ~60% of the height: must not count.
+            assert!(!rect_is_fullscreen(&rect(0.0, 400.0, 1800.0, 700.0), &primary()));
+        }
+
+        #[test]
+        fn tall_but_narrow_window_is_not_fullscreen() {
+            // Full height but only ~50% of the width: must not count.
+            assert!(!rect_is_fullscreen(&rect(0.0, 0.0, 900.0, 1169.0), &primary()));
+        }
+
+        #[test]
+        fn window_originating_on_another_display_is_ignored() {
+            // Secondary display to the right of the primary; the same size must not
+            // be attributed to the primary display.
+            assert!(!rect_nearly_covers(&rect(1800.0, 0.0, 1800.0, 1169.0), &primary()));
+        }
+
+        #[test]
+        fn layer_threshold_excludes_system_chrome() {
+            assert!(layer_is_app_content(Some(0)));
+            assert!(layer_is_app_content(Some(20)));
+            assert!(!layer_is_app_content(Some(24)));
+            assert!(!layer_is_app_content(Some(25)));
+            assert!(!layer_is_app_content(Some(26)));
+            // Desktop / wallpaper windows use a large negative layer.
+            assert!(!layer_is_app_content(Some(-2_147_483_623)));
+            assert!(!layer_is_app_content(None));
+        }
+    }
+}
+
+/// Detects whether the frontmost macOS application is currently fullscreen on any
+/// active display. No longer called (status-bar mode is additive and never hides
+/// the desktop pet), kept for future use. Never panics; any failure returns `false`.
+#[allow(dead_code)]
+pub fn frontmost_app_is_fullscreen() -> bool {
+    fullscreen::frontmost_pid_is_fullscreen(frontmost_application_pid())
+}
+
 /// Smoothly yields KuroCat from `NSStatusWindowLevel` down to `NSNormalWindowLevel` while a
 /// Remote Desktop app is active, then restores `NSStatusWindowLevel` when switching away (#40).
 pub fn set_yielded_below_remote_desktop(window: &WebviewWindow, yielded: bool) {

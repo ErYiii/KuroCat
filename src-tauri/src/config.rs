@@ -203,6 +203,9 @@ pub struct AppSettings {
     pub always_on_top: bool,
     pub click_through_locked: bool,
     pub show_key_bubbles: bool,
+    /// Live cat in the macOS menu bar. Defaults to off for existing installs.
+    #[serde(default)]
+    pub statusbar_mode: bool,
     pub sound_enabled: bool,
     #[serde(default)]
     pub typing_sound_enabled: bool,
@@ -261,6 +264,7 @@ impl Default for AppSettings {
             always_on_top: true,
             click_through_locked: false,
             show_key_bubbles: true,
+            statusbar_mode: false,
             sound_enabled: true,
             typing_sound_enabled: false,
             autostart: false,

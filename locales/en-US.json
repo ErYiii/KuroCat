@@ -143,6 +143,7 @@
     "tooltip_admin": "KuroCat (Admin · Game Input Ready)",
     "toggle_show": "Show / Hide KuroCat",
     "pause_guard": "Pause Hooks & Hide (Anti-Cheat Safe)",
+    "statusbar_mode": "Status Bar Mode (live cat in menu bar)",
     "admin_ready": "✓ Running as Administrator",
     "admin_restart": "Restart as Administrator (For Games)",
     "click_through_windows": "Lock Click-Through (Hold Alt to Interact)",

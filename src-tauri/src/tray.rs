@@ -5,6 +5,7 @@ use crate::{
     apply_scale_and_save, apply_tail_key_mode_and_save, is_pet_visible, reset_window_position,
     set_pet_always_on_top, set_pet_visible, shutdown_pet_windows, AppState,
 };
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -14,6 +15,7 @@ use tauri::{AppHandle, Emitter, Listener, Manager, Wry};
 #[derive(Clone)]
 struct TrayCheckHandles {
     pause_guard: CheckMenuItem<Wry>,
+    statusbar_mode: CheckMenuItem<Wry>,
     click_through: CheckMenuItem<Wry>,
     key_bubbles: CheckMenuItem<Wry>,
     privacy_guard: CheckMenuItem<Wry>,
@@ -60,6 +62,7 @@ fn default_tray_tooltip(lang: &str) -> String {
 pub fn sync_checkmarks(s: &AppSettings) {
     if let Ok(guard) = active_handles().lock() {
         if let Some(h) = guard.as_ref() {
+            let _ = h.statusbar_mode.set_checked(s.statusbar_mode);
             let _ = h.click_through.set_checked(s.click_through_locked);
             let _ = h.key_bubbles.set_checked(s.show_key_bubbles);
             let _ = h.privacy_guard.set_checked(s.privacy_password_guard);
@@ -111,6 +114,14 @@ fn build_tray_menu(
         t(lang, "tray.pause_guard"),
         true,
         paused,
+        None::<&str>,
+    )?;
+    let statusbar_mode = CheckMenuItem::with_id(
+        app,
+        "statusbar_mode",
+        t(lang, "tray.statusbar_mode"),
+        true,
+        initial.statusbar_mode,
         None::<&str>,
     )?;
     #[cfg(windows)]
@@ -470,6 +481,7 @@ fn build_tray_menu(
         &[
             &toggle_show,
             &pause_guard,
+            &statusbar_mode,
             &restart_as_admin,
             &sep1,
             &click_through,
@@ -492,6 +504,7 @@ fn build_tray_menu(
         &[
             &toggle_show,
             &pause_guard,
+            &statusbar_mode,
             &sep1,
             &click_through,
             &breed_menu,
@@ -513,6 +526,7 @@ fn build_tray_menu(
         &[
             &toggle_show,
             &pause_guard,
+            &statusbar_mode,
             &sep1,
             &click_through,
             &breed_menu,
@@ -530,6 +544,7 @@ fn build_tray_menu(
 
     let handles = TrayCheckHandles {
         pause_guard,
+        statusbar_mode,
         click_through,
         key_bubbles,
         privacy_guard,
@@ -614,9 +629,17 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
     let icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
 
     // Keep tray checkmarks synchronized when settings change from right-click menu, toast, or MCP.
+    let settings_app = app.clone();
     app.listen("kuro-settings", move |ev| {
         if let Ok(s) = serde_json::from_str::<AppSettings>(ev.payload()) {
             sync_checkmarks(&s);
+            let active = settings_app
+                .state::<AppState>()
+                .statusbar_mode
+                .load(Ordering::SeqCst);
+            if s.statusbar_mode != active {
+                crate::statusbar::apply_statusbar_mode(&settings_app, s.statusbar_mode);
+            }
         }
     });
 
@@ -720,6 +743,17 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                         let _ = tray.set_tooltip(Some(tip));
                     }
                     set_pet_visible(app, !next);
+                }
+                "statusbar_mode" => {
+                    let (enabled, updated) = {
+                        let mut s = state.settings.lock().unwrap();
+                        s.statusbar_mode = !s.statusbar_mode;
+                        crate::config::save_settings(&s);
+                        (s.statusbar_mode, s.clone())
+                    };
+                    sync_checkmarks(&updated);
+                    crate::statusbar::apply_statusbar_mode(app, enabled);
+                    let _ = app.emit("kuro-settings", updated);
                 }
                 #[cfg(windows)]
                 "restart_as_admin" => {

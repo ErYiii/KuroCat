@@ -143,6 +143,7 @@
     "tooltip_admin": "KuroCat（管理者 · ゲーム入力対応）",
     "toggle_show": "KuroCat を表示 / 非表示",
     "pause_guard": "入力監視を一時停止して隠す（アンチチート対策）",
+    "statusbar_mode": "ステータスバー表示（メニューバーの動く猫）",
     "admin_ready": "✓ 管理者権限で実行中",
     "admin_restart": "管理者として再起動（ゲーム入力用）",
     "click_through_windows": "クリック透過ロック（Alt 長押しで操作）",
