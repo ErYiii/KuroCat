@@ -420,8 +420,8 @@ export function resolveFurPalette3D(skin: CatSkinConfig, style: RenderStyle3D): 
         isDarkFur: isDark,
         lightContour: isDark ? null : parseRgbOrHexColor(skin.outlineColor, '#6b5e54').hex,
         // 虎斑皮肤加卡通描边（插画风格的关键特征）
-        outline: pat === 'tabby' ? parseRgbOrHexColor(skin.stripeColor, '#3a3c3f').hex : null,
-        outlineAmt: pat === 'tabby' ? 0.78 : 0,
+        outline: pat === 'tabby' ? parseRgbOrHexColor(skin.outlineColor, '#2b2f34').hex : null,
+        outlineAmt: pat === 'tabby' ? 0.85 : 0,
         accent,
         accentRight,
         accentSide,
