@@ -43,7 +43,7 @@ interface AppSettings {
   liveCaptureEnabled?: boolean;
   liveChromaColor?: 'blue' | 'green' | 'magenta';
   liveHidePet?: boolean;
-  renderMode?: '2d' | '3d' | 'illustration';
+  renderMode?: '2d' | '3d';
   collarColor?: 'none' | 'red' | 'blue' | 'pink' | 'green';
   headphoneMode?: 'auto' | 'on' | 'off';
   fpsCap?: number;
@@ -395,12 +395,7 @@ function syncUI(): void {
   const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
   renderBreedPills();
 
-  const renderMode =
-    settings.renderMode === '2d'
-      ? '2d'
-      : settings.renderMode === 'illustration'
-        ? 'illustration'
-        : '3d';
+  const renderMode = settings.renderMode === '2d' ? '2d' : '3d';
   const collarColor =
     settings.collarColor === 'red' ||
     settings.collarColor === 'blue' ||
@@ -428,7 +423,7 @@ function syncUI(): void {
   }
   const collarRowEl = document.getElementById('collar-row');
   if (collarRowEl) {
-    collarRowEl.classList.toggle('hidden', renderMode !== '3d' || isDafeiyu);
+    collarRowEl.classList.toggle('hidden', renderMode === '2d' || isDafeiyu);
   }
 
   const headphoneMode =
@@ -659,7 +654,7 @@ async function bootstrap(): Promise<void> {
       }
 
       const renderModeAttr = target.dataset.rendermode;
-      if (renderModeAttr === '2d' || renderModeAttr === '3d' || renderModeAttr === 'illustration') {
+      if (renderModeAttr === '2d' || renderModeAttr === '3d') {
         void applySettingsPatch({ renderMode: renderModeAttr });
         return;
       }

@@ -11,7 +11,6 @@ import {
 import { catAudio } from './audio';
 import { resolveCustomSkin, type CatSkinConfig, type ResolvedSkin } from './catSkins';
 import { DaFeiYuRenderer, type DaFeiYuLayout } from './dafeiyuRenderer';
-import { IllustrationPet } from './illustrationPet';
 
 export const LOGICAL_W = 420;
 export const LOGICAL_H = 440;
@@ -1290,9 +1289,6 @@ export class KuroCatEngine {
   private spineLean = 0;    // -1 (mouse lean: head shifts -46px left while hips stay anchored!) .. +1
   private headTilt = 0;
   private typingHunch = 0;  // 0..1 lowers head & rounds posture slightly when typing
-  /** 插画模式：用位图素材替代程序化猫身 */
-  private illustrationMode = false;
-  private readonly illustration = new IllustrationPet();
   private typingSway = 0;   // -1..+1 lively left-right torso & head sway while typing!
   private typingSwayVel = 0;
   private typingGroovePhase = 0;
@@ -1342,11 +1338,6 @@ export class KuroCatEngine {
   private fpsCap = 0;
   private sleepTrimSent = false;
   public onDeepSleep: (() => void) | null = null;
-
-  /** 插画模式：true 时用美短位图素材渲染宠物本体（键盘/鼠标/气泡逻辑保持不变） */
-  public setIllustrationMode(on: boolean): void {
-    this.illustrationMode = Boolean(on);
-  }
 
   public setFpsCap(cap: number): void {
     this.fpsCap = cap === 30 ? 30 : cap === 60 ? 60 : 0;
@@ -3839,41 +3830,23 @@ export class KuroCatEngine {
       ctx.translate(-pivotX, -pivotY);
     }
 
-    // 插画模式：直接用美短位图素材替代尾巴/猫身/爪子这三层（键盘、鼠标、气泡不受影响）
-    let illoDrawn = false;
-    if (this.illustrationMode) {
-      let press = 0;
-      for (const anim of this.keyAnims.values()) {
-        if (anim.pressAmount > press) press = anim.pressAmount;
-      }
-      illoDrawn = this.illustration.draw(ctx, {
-        breath,
-        sleep: this.sleepAmount,
-        typing: this.typingHunch,
-        press,
-        tilt: this.headTilt,
-      });
+    // Layer 2: Plush cat tail (tucks away cleanly when peeking from edge!)
+    if (peekP < 0.55) {
+      ctx.save();
+      if (peekP > 0.02) ctx.globalAlpha = Math.max(0, 1 - peekP * 1.9);
+      this.drawTail(ctx);
+      ctx.restore();
     }
 
-    if (!illoDrawn) {
-      // Layer 2: Plush cat tail (tucks away cleanly when peeking from edge!)
-      if (peekP < 0.55) {
-        ctx.save();
-        if (peekP > 0.02) ctx.globalAlpha = Math.max(0, 1 - peekP * 1.9);
-        this.drawTail(ctx);
-        ctx.restore();
-      }
+    // Layer 3: Exact measured spine-deformable cat silhouette (ears, cheeks, neck, pear belly, grounded hind feet, eyes & tiny whiskers)
+    this.drawCatBody(ctx, breath, purrShift);
 
-      // Layer 3: Exact measured spine-deformable cat silhouette (ears, cheeks, neck, pear belly, grounded hind feet, eyes & tiny whiskers)
-      this.drawCatBody(ctx, breath, purrShift);
+    // Layer 4: True-scale velvety cat paws (tapered idle legs / edge-gripping peek paws / poking / grooming!)
+    this.drawPaw(ctx, this.leftPaw, breath);
+    this.drawPaw(ctx, this.rightPaw, breath);
 
-      // Layer 4: True-scale velvety cat paws (tapered idle legs / edge-gripping peek paws / poking / grooming!)
-      this.drawPaw(ctx, this.leftPaw, breath);
-      this.drawPaw(ctx, this.rightPaw, breath);
-
-      // Layer 4.5: Alive cat comic FX (anger 💢 mark, tail-slam starburst & dust puffs, sleepy Zzz, chin hearts, groom sparkles)
-      this.drawCatAliveFx(ctx, performance.now(), breath);
-    }
+    // Layer 4.5: Alive cat comic FX (anger 💢 mark, tail-slam starburst & dust puffs, sleepy Zzz, chin hearts, groom sparkles)
+    this.drawCatAliveFx(ctx, performance.now(), breath);
     ctx.restore();
 
     // Layer 4.8: Screen-edge-aligned 2D gripping paws hugging flush around the vertical left/right screen border!

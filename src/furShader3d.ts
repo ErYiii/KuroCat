@@ -37,6 +37,9 @@ export function withArmRootPush<T extends THREE.Material>(mat: T): T {
 }
 
 export interface FurPalette3D {
+  /** 卡通描边颜色（不传则无描边） */
+  outline?: string | null;
+  outlineAmt?: number;
   id: string;
   fur: string;
   light: string;
@@ -416,6 +419,9 @@ export function resolveFurPalette3D(skin: CatSkinConfig, style: RenderStyle3D): 
         eyeCatchlight: skin.eyeCatchlight !== false,
         isDarkFur: isDark,
         lightContour: isDark ? null : parseRgbOrHexColor(skin.outlineColor, '#6b5e54').hex,
+        // 虎斑皮肤加卡通描边（插画风格的关键特征）
+        outline: pat === 'tabby' ? parseRgbOrHexColor(skin.stripeColor, '#3a3c3f').hex : null,
+        outlineAmt: pat === 'tabby' ? 0.78 : 0,
         accent,
         accentRight,
         accentSide,
@@ -436,6 +442,8 @@ export class FurShaderSystem {
     this.uniforms = {
       uFur: { value: new THREE.Color('#141315') },
       uLight: { value: new THREE.Color('#f7f5ee') },
+      uOutline: { value: new THREE.Color('#33353a') },
+      uOutlineAmt: { value: 0.0 },
       uDark: { value: new THREE.Color('#141315') },
       uPatchA: { value: new THREE.Color('#141315') },
       uPatchB: { value: new THREE.Color('#141315') },
@@ -575,6 +583,8 @@ export class FurShaderSystem {
 
     const fragmentShader = `
       uniform vec3 uFur, uLight, uDark, uPatchA, uPatchB, uPoint, uInner, uPawColor, uEarOuter, uEarTip, uArmColor, uTailBase, uTailTip;
+      uniform vec3 uOutline;
+      uniform float uOutlineAmt;
       uniform float uStripes, uMuzzle, uBib, uCalico, uTuxedo, uPoints, uInnerAmt, uShade, uIsDarkFur, uEarOuterAmt, uEarTipAmt, uArmColorAmt, uTailBaseAmt, uTailTipAmt, uTailStripes;
       uniform int uSpotCount;
       uniform vec4 uSpotPos[${MAX_CUSTOM_SPOTS}];
@@ -856,6 +866,10 @@ export class FurShaderSystem {
           col *= 1.0 - uShade * 0.14 * pow(1.0 - ndv, 2.2);
         }
 
+        // 卡通描边：视线掠射处压深，做出插画那种深色轮廓
+        float rimMask = smoothstep(0.72, 0.06, ndv);
+        col = mix(col, uOutline, rimMask * uOutlineAmt);
+
         gl_FragColor = vec4(col, 1.0);
         #include <colorspace_fragment>
       }
@@ -875,6 +889,12 @@ export class FurShaderSystem {
     };
     setColor('uFur', p.fur);
     setColor('uLight', p.light);
+    if (p.outline) {
+      setColor('uOutline', p.outline);
+      this.uniforms.uOutlineAmt.value = p.outlineAmt ?? 0.5;
+    } else {
+      this.uniforms.uOutlineAmt.value = 0.0;
+    }
     setColor('uDark', p.dark);
     setColor('uPatchA', p.patchA);
     setColor('uPatchB', p.patchB);

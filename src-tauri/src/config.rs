@@ -66,7 +66,6 @@ pub fn default_render_mode() -> String {
 pub fn normalize_render_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "2d" => "2d".to_string(),
-        "illustration" => "illustration".to_string(),
         _ => "3d".to_string(),
     }
 }

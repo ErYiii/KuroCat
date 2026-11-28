@@ -840,6 +840,8 @@ export class KuroCatEngine3D {
   private tailKeyIdSet = new Set<string>(DEFAULT_TAIL_KEY_IDS);
   private bend = { x: 0, z: 0, squash: 0, bellySwell: 0 };
   private headRot = { pitch: -0.04, yaw: 0, roll: 0 };
+  /** 眨眼闭合量 0..1，供纸偶模式复用 */
+  private blinkAmt = 0;
 
   private paws: { L: PawTrack3D; R: PawTrack3D };
   private tailTap = {
@@ -3953,6 +3955,7 @@ export class KuroCatEngine3D {
     if (act && act.kind === 'slowBlink') {
       blinkClose = Math.max(blinkClose, Math.sin(actU * Math.PI));
     }
+    this.blinkAmt = blinkClose;
     const dozeClose = this.dozeLidClose;
     const yawnClose = Math.min(1, this.yawnAmt * 1.45);
     const stretchClose = Math.min(1, this.stretchAmt * 1.25);
