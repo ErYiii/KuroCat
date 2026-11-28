@@ -42,7 +42,7 @@
     "section_obs": "OBS 透過ソース",
     "copy_obs_short": "ソース URL をコピー",
     "breed_label": "スキン（MCP カスタム対応）",
-    "render_mode_label": "描画モード（3D / 2D）",
+    "render_mode_label": "表示モード（3D / 2D / イラスト）",
     "render_3d": "✨ 3D フィギュア",
     "render_3d_title": "Three.js 3D 立体フィギュア",
     "render_2d": "🎨 2D クラシック",
@@ -112,7 +112,10 @@
     "check_update": "更新を確認 v{ver}",
     "update_ready": "v{ver} に更新",
     "checking_short": "確認中...",
-    "quit": "終了"
+    "quit": "終了",
+    "render_illustration_short": "イラスト",
+    "render_illustration": "🐈 イラスト",
+    "render_illustration_title": "イラスト素材（ビットマップ）"
   },
   "breeds": {
     "black": "黒猫",

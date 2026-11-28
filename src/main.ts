@@ -31,7 +31,7 @@ import {
   t,
 } from './i18n';
 
-type DesktopRenderMode = '2d' | '3d';
+type DesktopRenderMode = '2d' | '3d' | 'illustration';
 type HeadphoneMode = 'auto' | 'on' | 'off';
 
 interface AppSettings {
@@ -413,7 +413,7 @@ function shouldWearHeadphonesNow(): boolean {
 
 function wants3DNow(): boolean {
   return (
-    settings.renderMode !== '2d' &&
+    settings.renderMode === '3d' &&
     settings.catBreed !== 'dafeiyu' &&
     !tailPickerOpen &&
     !isWin7Ulw &&
@@ -687,7 +687,12 @@ function syncMenuUI(): void {
   const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
   renderBreedPills();
 
-  const renderMode: DesktopRenderMode = settings.renderMode === '2d' ? '2d' : '3d';
+  const renderMode: DesktopRenderMode =
+    settings.renderMode === '2d'
+      ? '2d'
+      : settings.renderMode === 'illustration'
+        ? 'illustration'
+        : '3d';
   const collarColor: CollarColorId =
     settings.collarColor === 'red' ||
     settings.collarColor === 'blue' ||
@@ -739,6 +744,7 @@ function syncMenuUI(): void {
   engine.setHeadphones(shouldWearHeadphonesNow());
   engine.setKeyboardConfig(kbLayout, kbOrient);
   engine.setTailKeyConfig(tailMode, tailIds);
+  engine.setIllustrationMode(settings.renderMode === 'illustration');
   engine.setFpsCap(fpsCapNum);
   engine3d?.setFpsCap(fpsCapNum);
   if (!sliderDragging) {
@@ -1386,7 +1392,7 @@ async function bootstrap(): Promise<void> {
     if (Boolean(settings.statusbarMode) !== prevStatusbarMode) {
       setStatusbarMode(Boolean(settings.statusbarMode));
     }
-    if (prevRenderMode === '2d' && settings.renderMode !== '2d') {
+    if (prevRenderMode !== '3d' && settings.renderMode === '3d') {
       webgl3dUnavailable = false;
     }
     lastKnownLockState = settings.clickThroughLocked;
@@ -1933,7 +1939,7 @@ async function bootstrap(): Promise<void> {
     }
 
     const renderModeAttr = target.dataset.rendermode;
-    if (renderModeAttr === '2d' || renderModeAttr === '3d') {
+    if (renderModeAttr === '2d' || renderModeAttr === '3d' || renderModeAttr === 'illustration') {
       void applySettingsPatch({ renderMode: renderModeAttr });
       return;
     }

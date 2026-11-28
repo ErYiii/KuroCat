@@ -42,7 +42,7 @@
     "section_obs": "OBS 투명 소스",
     "copy_obs_short": "소스 주소 복사",
     "breed_label": "캐릭터 스킨 (MCP 커스텀 지원)",
-    "render_mode_label": "렌더 모드 (3D / 2D)",
+    "render_mode_label": "표시 모드 (3D / 2D / 일러스트)",
     "render_3d": "✨ 3D 피규어",
     "render_3d_title": "Three.js 3D 입체 피규어",
     "render_2d": "🎨 2D 클래식",
@@ -112,7 +112,10 @@
     "check_update": "업데이트 확인 v{ver}",
     "update_ready": "v{ver} 업데이트",
     "checking_short": "확인 중...",
-    "quit": "종료"
+    "quit": "종료",
+    "render_illustration_short": "일러스트",
+    "render_illustration": "🐈 일러스트",
+    "render_illustration_title": "일러스트 비트맵 펫"
   },
   "breeds": {
     "black": "검은 고양이",

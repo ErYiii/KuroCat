@@ -42,7 +42,7 @@
     "section_obs": "OBS Source",
     "copy_obs_short": "Copy Source URL",
     "breed_label": "Pet Skin (MCP customizable)",
-    "render_mode_label": "Visual Engine (3D / 2D)",
+    "render_mode_label": "Visual mode (3D / 2D / Ink)",
     "render_3d": "✨ 3D Figurine",
     "render_3d_title": "Three.js 3D volumetric figurine",
     "render_2d": "🎨 2D Classic",
@@ -112,7 +112,10 @@
     "check_update": "Check Update v{ver}",
     "update_ready": "Update v{ver}",
     "checking_short": "Checking...",
-    "quit": "Quit"
+    "quit": "Quit",
+    "render_illustration_short": "Ink",
+    "render_illustration": "🐈 Ink",
+    "render_illustration_title": "Illustrated bitmap pet"
   },
   "breeds": {
     "black": "Black Cat",

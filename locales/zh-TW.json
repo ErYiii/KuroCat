@@ -42,7 +42,7 @@
     "section_obs": "OBS 透明直播源",
     "copy_obs_short": "複製透明源網址",
     "breed_label": "角色外觀（支援 MCP 訂製）",
-    "render_mode_label": "視覺模式（可選 3D / 2D）",
+    "render_mode_label": "視覺模式（3D / 2D / 插畫）",
     "render_3d": "✨ 3D 立體",
     "render_3d_title": "Three.js 真 3D 立體光影公仔",
     "render_2d": "🎨 2D 經典",
@@ -112,7 +112,10 @@
     "check_update": "檢查更新 v{ver}",
     "update_ready": "升級 v{ver}",
     "checking_short": "偵測中...",
-    "quit": "結束"
+    "quit": "結束",
+    "render_illustration_short": "插畫",
+    "render_illustration": "🐈 插畫",
+    "render_illustration_title": "美短插畫素材，點陣精靈圖"
   },
   "breeds": {
     "black": "經典小黑貓",

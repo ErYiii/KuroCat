@@ -20,3 +20,7 @@ android/app/src/main/assets/web/
 *.aab
 # Local verification screenshots — not part of the shipped project
 docs/statusbar-preview/
+
+# 素材生成的中间产物（原图带背景、矢量草稿），不入库
+assets/meiduan/raw/
+assets/meiduan/draft/
