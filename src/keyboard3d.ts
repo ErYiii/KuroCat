@@ -273,6 +273,16 @@ interface KeyEntry3D {
 interface KeyAtlasData {
   tex: THREE.CanvasTexture;
   rects: Map<string, [number, number, number, number]>;
+  /** Safe neutral (cream, legend-free) UV rect used when a legend lookup misses. */
+  fallback: [number, number, number, number];
+}
+
+interface AtlasTile {
+  key: string;
+  label: string;
+  subLabel: string;
+  icon: string | null;
+  accent: 'base' | 'mod' | 'orange' | 'red';
 }
 
 const keyAtlasCache = new Map<string, KeyAtlasData>();
@@ -285,12 +295,240 @@ let atlasMaxAnisotropy = 8;
  * (192x192 per tile for 3K Retina, linear-filtered without mipmaps -> ~14 MB VRAM instead of ~38 MB!), collapsing
  * 67-108 separate keycap textures and 201-324 draw calls into just 2 InstancedMesh draw calls total!
  */
+/** Keys whose legend is a printed vector icon rather than text (K3 Max F-row + utilities). */
+const ICON_KEY_IDS = new Set([
+  'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12',
+  'prt', 'light',
+]);
+
+/** Icon-only keys: the glyph replaces the legend entirely (no text below it). */
+const ICON_ONLY_IDS = new Set(['prt', 'light']);
+
+function iconOf(spec: KeySpec, layoutId: KeyboardLayoutId): string | null {
+  // Only the 75% replica prints vector glyphs; the 65% / 108% layouts keep text legends.
+  if (layoutId !== '75') return null;
+  return ICON_KEY_IDS.has(spec.id) ? spec.id : null;
+}
+
+/** `CanvasRenderingContext2D.roundRect` is Safari 16+; fall back to arcs on older WebKit. */
+function roundRectPath(
+  g: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  g.beginPath();
+  if (typeof g.roundRect === 'function') {
+    g.roundRect(x, y, w, h, r);
+    return;
+  }
+  const rr = Math.min(r, w * 0.5, h * 0.5);
+  g.moveTo(x + rr, y);
+  g.lineTo(x + w - rr, y);
+  g.arcTo(x + w, y, x + w, y + rr, rr);
+  g.lineTo(x + w, y + h - rr);
+  g.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+  g.lineTo(x + rr, y + h);
+  g.arcTo(x, y + h, x, y + h - rr, rr);
+  g.lineTo(x, y + rr);
+  g.arcTo(x, y, x + rr, y, rr);
+  g.closePath();
+}
+
+/**
+ * Draws one Keychron-style function glyph centred on the current origin.
+ * Stroke-based so it survives being minified to ~10px on the desktop model.
+ */
+function drawKeyIcon(g: CanvasRenderingContext2D, id: string, color: string): void {
+  g.save();
+  g.strokeStyle = color;
+  g.fillStyle = color;
+  g.lineWidth = 12;
+  g.lineCap = 'round';
+  g.lineJoin = 'round';
+
+  const sun = (rayInner: number, rayOuter: number, rays: number, dot: boolean) => {
+    g.beginPath();
+    g.arc(0, 0, 23, 0, Math.PI * 2);
+    g.stroke();
+    for (let i = 0; i < rays; i++) {
+      const a = (i / rays) * Math.PI * 2 - Math.PI / 2;
+      const x0 = Math.cos(a) * rayInner;
+      const y0 = Math.sin(a) * rayInner;
+      if (dot) {
+        g.beginPath();
+        g.arc(x0, y0, 5, 0, Math.PI * 2);
+        g.fill();
+      } else {
+        g.beginPath();
+        g.moveTo(x0, y0);
+        g.lineTo(Math.cos(a) * rayOuter, Math.sin(a) * rayOuter);
+        g.stroke();
+      }
+    }
+  };
+
+  const speaker = (waves: number) => {
+    g.beginPath();
+    g.moveTo(-42, -14);
+    g.lineTo(-24, -14);
+    g.lineTo(-4, -36);
+    g.lineTo(-4, 36);
+    g.lineTo(-24, 14);
+    g.lineTo(-42, 14);
+    g.closePath();
+    g.fill();
+    for (let i = 0; i < waves; i++) {
+      g.beginPath();
+      g.arc(2, 0, 20 + i * 17, -Math.PI / 3, Math.PI / 3);
+      g.stroke();
+    }
+  };
+
+  const triangle = (dir: 1 | -1, x: number) => {
+    g.beginPath();
+    g.moveTo(x - 15 * dir, -20);
+    g.lineTo(x + 15 * dir, 0);
+    g.lineTo(x - 15 * dir, 20);
+    g.closePath();
+    g.fill();
+  };
+
+  const keyboardRect = () => {
+    roundRectPath(g, -44, -18, 88, 44, 10);
+    g.stroke();
+  };
+
+  switch (id) {
+    case 'f1': // brightness down
+      sun(30, 0, 8, true);
+      break;
+    case 'f2': // brightness up
+      sun(32, 50, 8, false);
+      break;
+    case 'f3': { // mission control / window switcher: two offset panes
+      roundRectPath(g, -38, -32, 52, 42, 8);
+      g.stroke();
+      roundRectPath(g, -10, -6, 52, 42, 8);
+      g.stroke();
+      break;
+    }
+    case 'f4': { // launchpad: 3x3 grid
+      const s = 13;
+      const gap = 21;
+      for (let r = -1; r <= 1; r++) {
+        for (let c = -1; c <= 1; c++) {
+          roundRectPath(g, c * gap - s / 2, r * gap - s / 2, s, s, 4);
+          g.fill();
+        }
+      }
+      break;
+    }
+    case 'f5': // backlight down
+      keyboardRect();
+      g.beginPath();
+      g.moveTo(-16, 4);
+      g.lineTo(0, 20);
+      g.lineTo(16, 4);
+      g.stroke();
+      break;
+    case 'f6': // backlight up
+      keyboardRect();
+      g.beginPath();
+      g.moveTo(-16, 20);
+      g.lineTo(0, 4);
+      g.lineTo(16, 20);
+      g.stroke();
+      break;
+    case 'f7': // previous track
+      triangle(-1, 6);
+      triangle(-1, 34);
+      break;
+    case 'f8': // play / pause
+      triangle(1, -18);
+      g.beginPath();
+      g.moveTo(12, -20);
+      g.lineTo(12, 20);
+      g.moveTo(30, -20);
+      g.lineTo(30, 20);
+      g.stroke();
+      break;
+    case 'f9': // next track
+      triangle(1, -34);
+      triangle(1, -6);
+      break;
+    case 'f10': // mute
+      speaker(0);
+      break;
+    case 'f11': // volume down
+      speaker(1);
+      break;
+    case 'f12': // volume up
+      speaker(2);
+      break;
+    case 'prt': { // screenshot / snip
+      roundRectPath(g, -34, -34, 68, 68, 10);
+      g.stroke();
+      g.beginPath();
+      g.moveTo(-14, -14);
+      g.lineTo(14, 14);
+      g.moveTo(14, -14);
+      g.lineTo(-14, 14);
+      g.stroke();
+      break;
+    }
+    case 'light': { // backlight bulb
+      g.beginPath();
+      g.arc(0, -6, 26, 0, Math.PI * 2);
+      g.stroke();
+      g.beginPath();
+      g.moveTo(-11, 24);
+      g.lineTo(11, 24);
+      g.moveTo(-7, 36);
+      g.lineTo(7, 36);
+      g.stroke();
+      break;
+    }
+    default:
+      break;
+  }
+  g.restore();
+}
+
+/** Normalises a KeySpec accent into the four atlas colour classes. */
+function accentOf(spec: KeySpec): 'base' | 'mod' | 'orange' | 'red' {
+  return spec.accent === 'orange'
+    ? 'orange'
+    : spec.accent === 'red'
+      ? 'red'
+      : spec.accent === 'mod'
+        ? 'mod'
+        : 'base';
+}
+
+/** Legend text actually printed on the cap (space is blank). */
+function legendOf(spec: KeySpec, layoutId: KeyboardLayoutId): { label: string; subLabel: string } {
+  const icon = iconOf(spec, layoutId);
+  return {
+    label: spec.id === 'space' || ICON_ONLY_IDS.has(spec.id) ? '' : spec.label,
+    // Icon keys print their glyph instead of a shifted symbol.
+    subLabel: icon ? '' : spec.subLabel ?? '',
+  };
+}
+
+/** Single source of truth for atlas tile keys — must be identical when writing AND reading. */
+function atlasKeyOf(spec: KeySpec, layoutId: KeyboardLayoutId): string {
+  const { label, subLabel } = legendOf(spec, layoutId);
+  return `${label}|${subLabel}|${iconOf(spec, layoutId) ?? ''}|${accentOf(spec)}`;
+}
+
 function getKeycapAtlas(
   layoutId: KeyboardLayoutId,
   keys: readonly KeySpec[],
   rotated180: boolean,
-): KeyAtlasData {
-  const cacheKey = `${layoutId}|${rotated180 ? 1 : 0}`;
+): KeyAtlasData {  const cacheKey = `${layoutId}|${rotated180 ? 1 : 0}`;
   const cached = keyAtlasCache.get(cacheKey);
   if (cached) return cached;
 
@@ -302,26 +540,16 @@ function getKeycapAtlas(
     }
   }
 
-  const unique: Array<{
-    key: string;
-    label: string;
-    accent: 'base' | 'mod' | 'orange' | 'red';
-  }> = [];
+  const unique: AtlasTile[] = [];
   const seen = new Set<string>();
   for (const spec of keys) {
-    const accent: 'base' | 'mod' | 'orange' | 'red' =
-      spec.accent === 'orange'
-        ? 'orange'
-        : spec.accent === 'red'
-          ? 'red'
-          : spec.accent === 'mod'
-            ? 'mod'
-            : 'base';
-    const label = spec.id === 'space' ? '' : spec.id === 'esc' ? 'Esc' : spec.label;
-    const tk = `${label}|${accent}`;
+    const accent = accentOf(spec);
+    const { label, subLabel } = legendOf(spec, layoutId);
+    const icon = iconOf(spec, layoutId);
+    const tk = `${label}|${subLabel}|${icon ?? ''}|${accent}`;
     if (!seen.has(tk)) {
       seen.add(tk);
-      unique.push({ key: tk, label, accent });
+      unique.push({ key: tk, label, subLabel, icon, accent });
     }
   }
 
@@ -329,6 +557,11 @@ function getKeycapAtlas(
   // texture filtering never bleeds their colour onto the cream keys!
   const nonAccent = unique.filter((u) => u.accent !== 'orange' && u.accent !== 'red');
   const accentOnly = unique.filter((u) => u.accent === 'orange' || u.accent === 'red');
+
+  // Reserve one legend-free cream tile as the safe fallback for any lookup miss.
+  // (Without this, a miss would sample the red accent row and paint keys solid red.)
+  const FALLBACK_KEY = '__blank__';
+  nonAccent.push({ key: FALLBACK_KEY, label: '', subLabel: '', icon: null, accent: 'base' });
 
   const CELL = 192;
   const cols = nonAccent.length <= 56 ? 8 : 12;
@@ -347,11 +580,7 @@ function getKeycapAtlas(
   const rects = new Map<string, [number, number, number, number]>();
   const PAD = 15;
 
-  const paintTile = (
-    item: { key: string; label: string; accent: 'base' | 'mod' | 'orange' | 'red' },
-    col: number,
-    row: number,
-  ) => {
+  const paintTile = (item: AtlasTile, col: number, row: number) => {
     const ox = col * CELL;
     const oy = row * CELL;
 
@@ -394,17 +623,41 @@ function getKeycapAtlas(
       CELL - PAD * 2 - rim,
     );
 
-    if (item.label) {
+    const inkColor = item.accent === 'orange' || item.accent === 'red' ? '#ffffff' : '#2b2d34';
+    if (item.icon || item.label || item.subLabel) {
       g.save();
       g.translate(ox + CELL * 0.5, oy + CELL * 0.5);
       if (rotated180) g.rotate(Math.PI);
       const len = item.label.length;
-      const fontSize = len >= 4 ? 44 : len === 3 ? 52 : len === 2 ? 64 : 78;
-      g.font = `700 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
-      g.fillStyle = item.accent === 'orange' || item.accent === 'red' ? '#ffffff' : '#2b2d34';
+      const stacked = Boolean(item.icon || item.subLabel);
+      // Two-line legends (75% shifted symbols / F-row icons) use smaller, stacked glyphs.
+      const fontSize = stacked
+        ? len >= 4 ? 40 : len === 3 ? 46 : len === 2 ? 54 : 64
+        : len >= 4 ? 44 : len === 3 ? 52 : len === 2 ? 64 : 78;
+      g.fillStyle = inkColor;
       g.textAlign = 'center';
       g.textBaseline = 'middle';
-      g.fillText(item.label, 0, 3);
+      if (item.icon) {
+        g.save();
+        g.translate(0, -CELL * 0.17);
+        g.scale(0.62, 0.62);
+        drawKeyIcon(g, item.icon, inkColor);
+        g.restore();
+      } else if (item.subLabel) {
+        g.font = `600 38px "Segoe UI", system-ui, sans-serif`;
+        g.fillText(item.subLabel, 0, -CELL * 0.19);
+      }
+      if (item.label) {
+        const maxW = CELL - PAD * 2 - 10;
+        let fs = fontSize;
+        g.font = `700 ${fs}px "Segoe UI", system-ui, sans-serif`;
+        const w = g.measureText(item.label).width;
+        if (w > maxW) {
+          fs = Math.max(20, Math.floor(fs * (maxW / w)));
+          g.font = `700 ${fs}px "Segoe UI", system-ui, sans-serif`;
+        }
+        g.fillText(item.label, 0, stacked ? CELL * 0.13 : 3);
+      }
       g.restore();
     }
 
@@ -437,7 +690,11 @@ function getKeycapAtlas(
   tex.anisotropy = atlasMaxAnisotropy;
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
-  const entry: KeyAtlasData = { tex, rects };
+  const entry: KeyAtlasData = {
+    tex,
+    rects,
+    fallback: rects.get(FALLBACK_KEY) ?? [0, 0, 0.1, 0.1],
+  };
   keyAtlasCache.set(cacheKey, entry);
   return entry;
 }
@@ -1036,14 +1293,7 @@ export class KeyboardAndMouse3D {
       sideInst.setMatrixAt(i, this.tmpMat);
       topInst.setMatrixAt(i, this.tmpMat);
 
-      const accent: 'base' | 'mod' | 'orange' | 'red' =
-        spec.accent === 'orange'
-          ? 'orange'
-          : spec.accent === 'red'
-            ? 'red'
-            : spec.accent === 'mod'
-              ? 'mod'
-              : 'base';
+      const accent = accentOf(spec);
       sideInst.setColorAt(
         i,
         accent === 'orange'
@@ -1055,8 +1305,7 @@ export class KeyboardAndMouse3D {
               : this.sideColorBase,
       );
 
-      const legendText = spec.id === 'space' ? '' : spec.id === 'esc' ? 'Esc' : spec.label;
-      const rect = atlas.rects.get(`${legendText}|${accent}`) ?? [0, 0, 0.1, 0.1];
+      const rect = atlas.rects.get(atlasKeyOf(spec, layoutId)) ?? atlas.fallback;
       uvRects[i * 4] = rect[0];
       uvRects[i * 4 + 1] = rect[1];
       uvRects[i * 4 + 2] = rect[2];

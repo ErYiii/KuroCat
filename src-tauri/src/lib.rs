@@ -4368,16 +4368,17 @@ fn start_hit_test_loop(
             let rx = (cx - win_x) as f64 / w;
             let ry = (cy - win_y) as f64 / h;
             let inside = rx >= 0.0 && rx <= 1.0 && ry >= 0.0 && ry <= 1.0;
-            let (locked, always_on_top, is_108, cur_scale) = {
+            let (locked, always_on_top, is_108, layout_name, cur_scale) = {
                 let s = settings.lock().unwrap();
                 (
                     s.click_through_locked,
                     s.always_on_top,
                     s.keyboard_layout == "108",
+                    s.keyboard_layout.clone(),
                     s.scale.clamp(0.20, 1.50),
                 )
             };
-            let layout_str = if is_108 { "108" } else { "65" };
+            let layout_str = if layout_name == "75" { "75" } else if is_108 { "108" } else { "65" };
             #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
             let _ = always_on_top;
 

@@ -1,6 +1,7 @@
 import {
   KEYBOARD_KEYS_65,
   KEYBOARD_KEYS_108,
+  KEYBOARD_LAYOUTS,
   getKeyboardLayout,
   type KeySpec,
   type KeyboardLayoutId,
@@ -1349,12 +1350,13 @@ export class KuroCatEngine {
     if (!ctx) throw new Error('Could not initialize 2D canvas context');
     this.ctx = ctx;
 
-    for (const k of KEYBOARD_KEYS_65) {
-      this.keyAnims.set(k.id, { pressed: false, pressAmount: 0, lastHitAt: -10000 });
-    }
-    for (const k of KEYBOARD_KEYS_108) {
-      if (!this.keyAnims.has(k.id)) {
-        this.keyAnims.set(k.id, { pressed: false, pressAmount: 0, lastHitAt: -10000 });
+    // Pre-register every layout's keys so switching 65% / 75% / 108% never leaves a key
+    // without an animation record (which would throw on the first key press).
+    for (const layout of Object.values(KEYBOARD_LAYOUTS)) {
+      for (const k of layout.keys) {
+        if (!this.keyAnims.has(k.id)) {
+          this.keyAnims.set(k.id, { pressed: false, pressAmount: 0, lastHitAt: -10000 });
+        }
       }
     }
 
@@ -6211,9 +6213,10 @@ export class KuroCatEngine {
       }
 
       const legend = key.id === 'space' ? (isTailSelected ? '␣' : '') : key.id === 'esc' ? 'Esc' : key.label;
-      if (legend) {
+      const subLegend = key.id === 'space' ? '' : key.subLabel ?? '';
+      if (legend || subLegend) {
         const isWideWord = legend.length >= 3;
-        const fontSize = is108
+        const baseFontSize = is108
           ? isWideWord
             ? 5.6
             : legend.length === 2
@@ -6224,12 +6227,12 @@ export class KuroCatEngine {
             : legend.length === 2
               ? 7.1
               : 8.6;
+        const fontSize = subLegend ? baseFontSize * 0.72 : baseFontSize;
         targetCtx.save();
         targetCtx.translate(x + w * 0.5, y + (h - 0.9) * 0.50);
         if (isCatFacing) {
           targetCtx.rotate(Math.PI);
         }
-        targetCtx.font = `700 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
         targetCtx.fillStyle = press > 0.14 || isTailSelected
           ? '#111214'
           : key.accent === 'orange' || key.accent === 'red'
@@ -6237,7 +6240,14 @@ export class KuroCatEngine {
             : '#2c2f36';
         targetCtx.textAlign = 'center';
         targetCtx.textBaseline = 'middle';
-        targetCtx.fillText(legend, 0, 0);
+        if (subLegend) {
+          targetCtx.font = `600 ${Math.max(4.2, fontSize * 0.78)}px "Segoe UI", system-ui, sans-serif`;
+          targetCtx.fillText(subLegend, 0, -h * 0.21);
+        }
+        if (legend) {
+          targetCtx.font = `700 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
+          targetCtx.fillText(legend, 0, subLegend ? h * 0.12 : 0);
+        }
         targetCtx.restore();
       }
     };

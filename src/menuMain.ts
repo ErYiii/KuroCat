@@ -13,6 +13,11 @@ import {
   t,
 } from './i18n';
 
+/** Accept the three user-selectable layouts (65 default, 75 and 108), fall back to 65. */
+function normalizeKeyboardLayoutId(value: unknown): KeyboardLayoutId {
+  return value === '75' || value === '108' ? value : '65';
+}
+
 interface AppSettings {
   x: number | null;
   y: number | null;
@@ -348,7 +353,7 @@ function syncUI(): void {
     updateOpacitySliderVisual(settings.opacity);
   }
 
-  const kbLayout: KeyboardLayoutId = settings.keyboardLayout === '108' ? '108' : '65';
+  const kbLayout: KeyboardLayoutId = normalizeKeyboardLayoutId(settings.keyboardLayout);
   const kbOrient: KeyboardOrientation = settings.keyboardOrientation === 'viewer' ? 'viewer' : 'cat';
   document.querySelectorAll<HTMLButtonElement>('[data-kblayout]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.kblayout === kbLayout);
@@ -667,7 +672,7 @@ async function bootstrap(): Promise<void> {
       }
 
       const kbLayoutAttr = target.dataset.kblayout;
-      if (kbLayoutAttr === '65' || kbLayoutAttr === '108') {
+      if (kbLayoutAttr === '65' || kbLayoutAttr === '75' || kbLayoutAttr === '108') {
         void applySettingsPatch({ keyboardLayout: kbLayoutAttr });
         return;
       }
