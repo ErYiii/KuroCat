@@ -277,10 +277,12 @@ interface KeyAtlasData {
 
 const keyAtlasCache = new Map<string, KeyAtlasData>();
 const miscTextureCache = new Map<string, THREE.CanvasTexture>();
+/** Max anisotropy for the keycap atlas; set from the renderer when available, else 8. */
+let atlasMaxAnisotropy = 8;
 
 /**
  * Packs all unique keycap legends for a layout + orientation into ONE compact CanvasTexture atlas
- * (96x96 per tile, linear-filtered without mipmaps -> ~4 MB VRAM instead of ~38 MB!), collapsing
+ * (192x192 per tile for 3K Retina, linear-filtered without mipmaps -> ~14 MB VRAM instead of ~38 MB!), collapsing
  * 67-108 separate keycap textures and 201-324 draw calls into just 2 InstancedMesh draw calls total!
  */
 function getKeycapAtlas(
@@ -328,7 +330,7 @@ function getKeycapAtlas(
   const nonAccent = unique.filter((u) => u.accent !== 'orange' && u.accent !== 'red');
   const accentOnly = unique.filter((u) => u.accent === 'orange' || u.accent === 'red');
 
-  const CELL = 96;
+  const CELL = 192;
   const cols = nonAccent.length <= 56 ? 8 : 12;
   const nonAccentRows = Math.ceil(nonAccent.length / cols);
   const totalRows = Math.max(1, nonAccentRows + (accentOnly.length > 0 ? 1 : 0));
@@ -339,11 +341,11 @@ function getKeycapAtlas(
   c.width = atlasW;
   c.height = atlasH;
   const g = c.getContext('2d')!;
-  g.fillStyle = '#f9f8f3';
+  g.fillStyle = '#f7f5ef';
   g.fillRect(0, 0, atlasW, atlasH);
 
   const rects = new Map<string, [number, number, number, number]>();
-  const PAD = 7.5;
+  const PAD = 15;
 
   const paintTile = (
     item: { key: string; label: string; accent: 'base' | 'mod' | 'orange' | 'red' },
@@ -357,30 +359,52 @@ function getKeycapAtlas(
       item.accent === 'orange'
         ? '#f59b2e'
         : item.accent === 'red'
-          ? '#d92b2b'
+          ? '#e0443c'
           : item.accent === 'mod'
-            ? '#e6e4db'
-            : '#f9f8f3';
+            ? '#d7d7d1'
+            : '#f7f5ef';
     g.fillRect(ox, oy, CELL, CELL);
 
-    // Sculpted concave PBT keycap sheen
+    // Top-lit gradient for the low-profile chiclet keycap.
     const grad = g.createLinearGradient(0, oy + PAD, 0, oy + CELL - PAD);
-    grad.addColorStop(0, 'rgba(255,255,255,0.28)');
-    grad.addColorStop(1, 'rgba(0,0,0,0.08)');
+    grad.addColorStop(0, 'rgba(255,255,255,0.34)');
+    grad.addColorStop(0.55, 'rgba(255,255,255,0.04)');
+    grad.addColorStop(1, 'rgba(0,0,0,0.10)');
     g.fillStyle = grad;
     g.fillRect(ox, oy, CELL, CELL);
+
+    // Subtle concave dish highlight: a soft radial sheen just above centre.
+    const dish = g.createRadialGradient(
+      ox + CELL * 0.5, oy + CELL * 0.40, CELL * 0.04,
+      ox + CELL * 0.5, oy + CELL * 0.50, CELL * 0.46,
+    );
+    dish.addColorStop(0, 'rgba(255,255,255,0.18)');
+    dish.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = dish;
+    g.fillRect(ox, oy, CELL, CELL);
+
+    // Faint inner rim shadow makes the recessed top face read at a glance.
+    const rim = CELL * 0.055;
+    g.strokeStyle = 'rgba(0,0,0,0.06)';
+    g.lineWidth = rim;
+    g.strokeRect(
+      ox + PAD + rim * 0.5,
+      oy + PAD + rim * 0.5,
+      CELL - PAD * 2 - rim,
+      CELL - PAD * 2 - rim,
+    );
 
     if (item.label) {
       g.save();
       g.translate(ox + CELL * 0.5, oy + CELL * 0.5);
       if (rotated180) g.rotate(Math.PI);
       const len = item.label.length;
-      const fontSize = len >= 4 ? 22 : len === 3 ? 26 : len === 2 ? 32 : 39;
+      const fontSize = len >= 4 ? 44 : len === 3 ? 52 : len === 2 ? 64 : 78;
       g.font = `700 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
       g.fillStyle = item.accent === 'orange' || item.accent === 'red' ? '#ffffff' : '#2b2d34';
       g.textAlign = 'center';
       g.textBaseline = 'middle';
-      g.fillText(item.label, 0, 1.5);
+      g.fillText(item.label, 0, 3);
       g.restore();
     }
 
@@ -399,7 +423,7 @@ function getKeycapAtlas(
     const accentRow = totalRows - 1;
     // Neutral backdrop: each tile fully repaints its own cell, so a red tile
     // sitting next to an orange tile stays crisp (no colour bleed).
-    g.fillStyle = '#f9f8f3';
+    g.fillStyle = '#f7f5ef';
     g.fillRect(0, accentRow * CELL, atlasW, CELL);
     for (let i = 0; i < accentOnly.length; i++) {
       paintTile(accentOnly[i], i % cols, accentRow);
@@ -410,6 +434,7 @@ function getKeycapAtlas(
   tex.generateMipmaps = false;
   tex.minFilter = THREE.LinearFilter;
   tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = atlasMaxAnisotropy;
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   const entry: KeyAtlasData = { tex, rects };
@@ -486,6 +511,58 @@ function makeMouseLabelTexture(char: 'L' | 'R', rotated180: boolean): THREE.Canv
   g.textAlign = 'center';
   g.textBaseline = 'middle';
   g.fillText(char, 0, 2);
+  g.restore();
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  miscTextureCache.set(key, tex);
+  return tex;
+}
+
+/**
+ * Trace a simplified Apple silhouette (a bitten body + a leaf) into a 2D context.
+ * Coordinates are normalised around the origin in a ~100x100 box.
+ */
+function traceAppleSilhouette(g: CanvasRenderingContext2D, scale: number, color: string): void {
+  g.scale(scale, scale);
+  g.fillStyle = color;
+  g.beginPath();
+  g.moveTo(0, -30);
+  g.bezierCurveTo(-13, -38, -31, -31, -39, -15);
+  g.bezierCurveTo(-49, 5, -40, 32, -21, 40);
+  g.bezierCurveTo(-11, 45, -4, 39, 4, 40);
+  g.bezierCurveTo(12, 41, 17, 47, 27, 43);
+  g.bezierCurveTo(40, 39, 47, 26, 46, 12);
+  // Bite: concave notch in the upper-right edge.
+  g.bezierCurveTo(45, 3, 35, -1, 31, 6);
+  g.bezierCurveTo(35, -5, 41, -13, 39, -19);
+  g.bezierCurveTo(37, -26, 31, -30, 24, -30);
+  g.bezierCurveTo(16, -30, 10, -26, 4, -28);
+  g.bezierCurveTo(2, -29, 1, -30, 0, -30);
+  g.closePath();
+  g.fill();
+  // Leaf
+  g.beginPath();
+  g.moveTo(3, -31);
+  g.bezierCurveTo(5, -45, 17, -53, 28, -50);
+  g.bezierCurveTo(24, -38, 14, -33, 3, -31);
+  g.closePath();
+  g.fill();
+}
+
+/** Grey Apple-logo silhouette for the 3D Magic Mouse palm rest. */
+function makeAppleLogoTexture(): THREE.CanvasTexture {
+  const key = 'mouse:apple-logo';
+  const hit = miscTextureCache.get(key);
+  if (hit) return hit;
+  const S = 128;
+  const c = document.createElement('canvas');
+  c.width = S;
+  c.height = S;
+  const g = c.getContext('2d')!;
+  g.clearRect(0, 0, S, S);
+  g.save();
+  g.translate(S / 2, S / 2 + 3);
+  traceAppleSilhouette(g, 1.05, 'rgba(205, 205, 201, 0.42)'); // very faint — a real Magic Mouse logo is a subtle etch, and the app's near-horizontal camera foreshortens any surface mark
   g.restore();
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -612,7 +689,10 @@ export class KeyboardAndMouse3D {
   private privacyPlate: THREE.Mesh | null = null;
   private privacyMat: THREE.MeshBasicMaterial;
 
-  constructor(scene: THREE.Scene) {
+  constructor(scene: THREE.Scene, maxAnisotropy = 8) {
+    // Use the renderer's real anisotropy when provided; fall back to 8.
+    atlasMaxAnisotropy = Number.isFinite(maxAnisotropy) ? Math.max(1, maxAnisotropy) : 8;
+
     // Open-ended 4-sided beveled keycap frustum (no invisible underside!)
     this.capSideGeo = new THREE.CylinderGeometry(Math.SQRT1_2 * 0.80, Math.SQRT1_2, 1, 4, 1, true);
     this.capSideGeo.rotateY(Math.PI / 4);
@@ -690,32 +770,22 @@ export class KeyboardAndMouse3D {
         (1 - (0.12 * z) / ML) *
         Math.sqrt(Math.max(0, 1 - (x / (MW * (1 - (0.07 * z) / ML))) ** 2 - (z / ML) ** 2));
 
-    // Merge vertical & horizontal mouse seams into a single static draw call
-    const seamMat = new THREE.MeshBasicMaterial({ color: '#8e9099', depthTest: true });
-    const vSeam = new TaperTube3D(12, 4, seamMat, 6);
-    vSeam.update(
-      (t, out) => {
-        const z = mix(-0.01, ML * 0.95, t);
-        out.set(0, onTop(0, z) + 0.003, z);
-      },
-      () => 0.0038,
-    );
+    // Magic Mouse has NO vertical left/right button seam — the whole top is one
+    // continuous glass touch surface. The only real seam is the subtle front
+    // edge of the touch surface / battery cover near the nose. Keep just that
+    // single faint horizontal line; a vertical seam reads as a generic mouse.
+    const seamMat = new THREE.MeshBasicMaterial({ color: '#b9babf', depthTest: true });
     const hSeam = new TaperTube3D(14, 4, seamMat, 6);
     hSeam.update(
       (t, out) => {
-        const x = mix(-MW * 0.94, MW * 0.94, t);
-        const z = -0.01 + 0.012 * Math.cos(Math.PI * (t - 0.5));
+        const x = mix(-MW * 0.88, MW * 0.88, t);
+        const z = -ML * 0.62 + 0.010 * Math.cos(Math.PI * (t - 0.5));
         out.set(x, onTop(x, z) + 0.003, z);
       },
-      () => 0.0036,
+      () => 0.0026,
     );
-    const mergedSeamsGeo = mergeStaticGeometries([
-      { geo: vSeam.mesh.geometry },
-      { geo: hSeam.mesh.geometry },
-    ]);
-    vSeam.mesh.geometry.dispose();
+    const seamsMesh = new THREE.Mesh(hSeam.mesh.geometry, seamMat);
     hSeam.mesh.geometry.dispose();
-    const seamsMesh = new THREE.Mesh(mergedSeamsGeo, seamMat);
     seamsMesh.renderOrder = 6;
 
     this.wheelMat = new THREE.MeshBasicMaterial({ color: '#555966', depthTest: true });
@@ -723,6 +793,9 @@ export class KeyboardAndMouse3D {
     wheel.scale.set(0.016, 0.013, 0.036);
     wheel.position.set(0, onTop(0, ML * 0.44) + 0.005, ML * 0.44);
     wheel.renderOrder = 7;
+    // The Magic Mouse has no scroll wheel: keep the mesh for scroll-flash
+    // bookkeeping but never draw it, so the logo reads as the only top mark.
+    wheel.visible = false;
 
     // Curved surface-hugging LMB (+X in cat-facing) & RMB (-X in cat-facing) highlight plates
     const makeBtnPatch = (sideSign: -1 | 1) => {
@@ -765,15 +838,19 @@ export class KeyboardAndMouse3D {
     rightBtn.renderOrder = 5;
     rightBtn.visible = false;
 
+    // Magic Mouse has no L/R legends: keep these materials hidden so the logo
+    // is the only mark on the palm rest. Press feedback uses leftBtn/rightBtn.
     this.mouseLabelLMat = new THREE.MeshBasicMaterial({
       map: makeMouseLabelTexture('L', true),
       transparent: true,
+      opacity: 0,
       depthTest: true,
       depthWrite: false,
     });
     this.mouseLabelRMat = new THREE.MeshBasicMaterial({
       map: makeMouseLabelTexture('R', true),
       transparent: true,
+      opacity: 0,
       depthTest: true,
       depthWrite: false,
     });
@@ -786,6 +863,34 @@ export class KeyboardAndMouse3D {
     lblR.position.set(-MW * 0.42, onTop(-MW * 0.42, ML * 0.48) + 0.009, ML * 0.48);
     lblR.renderOrder = 8;
 
+    // Apple logo on the palm rest, just below centre. Kept clear of the
+    // button seam (z ~ -0.01) and the hidden L/R labels so it reads cleanly.
+    const logoMat = new THREE.MeshBasicMaterial({
+      map: makeAppleLogoTexture(),
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    // Lay the decal flat on the dome: a tilted plane floats visibly above the
+    // shell at this camera angle. The app camera is nearly horizontal, so any
+    // surface mark is foreshortened — keep the logo small and very faint (see
+    // makeAppleLogoTexture) so it reads as a subtle etch, not a grey blob.
+    const logoGeo = new THREE.PlaneGeometry(0.055, 0.055, 10, 10);
+    logoGeo.rotateX(-Math.PI / 2);
+    const lp = logoGeo.attributes.position;
+    const logoZ = -ML * 0.15;
+    for (let i = 0; i < lp.count; i += 1) {
+      const x = lp.getX(i);
+      const z = lp.getZ(i) + logoZ;
+      lp.setY(i, onTop(x, z) + 0.005);
+      lp.setZ(i, z);
+    }
+    lp.needsUpdate = true;
+    logoGeo.computeVertexNormals();
+    const logo = new THREE.Mesh(logoGeo, logoMat);
+    logo.renderOrder = 9;
+
     this.mouseShape.add(
       mouseShadow,
       baseSkirt,
@@ -796,6 +901,7 @@ export class KeyboardAndMouse3D {
       wheel,
       lblL,
       lblR,
+      logo,
     );
     this.mouseShape.userData.leftBtn = leftBtn;
     this.mouseShape.userData.rightBtn = rightBtn;

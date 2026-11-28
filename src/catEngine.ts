@@ -255,38 +255,39 @@ const COMPACT_H = 104;
  */
 const COMPACT_HEAD = { cx: 50, cy: 34, w: 92, h: 66 };
 /**
- * Mini keyboard: centred at (58, 84), 80 x 34 (top edge 67 = the chin line).
+ * Mini keyboard: centred at (56, 84), 80 x 34 (top edge 67 = the chin line).
  * Shifted right from cx=42 so the white mouse can live on the LEFT of the deck
- * in viewer space. Its left edge is now x=18, leaving room for the mouse
- * (right edge x=16) at maximum drift. See COMPACT_MOUSE.
+ * in viewer space. Its left edge is now x=16, leaving room for the mouse
+ * (right edge x=15) at maximum drift. See COMPACT_MOUSE.
  */
-const COMPACT_KB = { cx: 58, cy: 84, w: 80, h: 34 };
+const COMPACT_KB = { cx: 56, cy: 84, w: 80, h: 34 };
 /**
  * White Magic Mouse — ALWAYS on the LEFT of the keyboard in VIEWER space.
  * The cat faces the viewer, so its own RIGHT paw (viewer's left) rests on the
  * mouse: the glyph mirrors the desktop scene. User-confirmed on 2026-11-28:
- * the menu-bar mouse MUST appear on the viewer's left (cx=10 < deck left edge
- * 18) and the cat's right paw is the one that reaches for it.
+ * the menu-bar mouse MUST appear on the viewer's left (cx=8 < deck left edge
+ * 16) and the cat's right paw is the one that reaches for it.
  * Do NOT move it back to the right. See renderStatusbarCompact().
  */
-const COMPACT_MOUSE = { cx: 10, cy: 88, w: 12, h: 18 };
+const COMPACT_MOUSE = { cx: 8, cy: 88, w: 12, h: 18 };
 /**
  * Front paws. The chin curve reaches y~66.6 at |x-50| = 16, so a paw box of
  * 65.5..78.5 keeps its top edge tucked behind the head (layering) while ~11
  * units of pad stay visible above the keyboard.
  */
 const COMPACT_PAW_L = { cx: 72, cy: 70, w: 19, h: 13 };
-const COMPACT_PAW_R = { cx: 42, cy: 70, w: 19, h: 13 };
+const COMPACT_PAW_R = { cx: 40, cy: 70, w: 19, h: 13 };
 /** Where the cat's right paw lands while the pointer is moving (on the viewer-left mouse). */
-const COMPACT_PAW_MOUSE = { cx: 12, cy: 84, w: 19, h: 13 };
+const COMPACT_PAW_MOUSE = { cx: 10, cy: 84, w: 19, h: 13 };
 /**
  * Bounding box of the ink plus a small safety margin so nothing touches the
  * PNG border: ears start at y=1, the deck ends at y=101,
- * whiskers now span x~1..99 (head widened), and the mouse reaches x=96.
+ * whiskers now span x~1..99 (head widened), and the mouse's left edge reaches
+ * x = 8 - 6 = 2, which is still > x0=0 after the left shift.
  * The taller of width/height drives the uniform scale in renderCompactGlyph();
  * height (102) dominates, so we grow content rather than shrink this box.
  */
-const COMPACT_INK = { x0: 1, y0: 0, x1: 97, y1: 102 };
+const COMPACT_INK = { x0: 0, y0: 0, x1: 97, y1: 102 };
 const COMPACT_INK_W = COMPACT_INK.x1 - COMPACT_INK.x0;
 const COMPACT_INK_H = COMPACT_INK.y1 - COMPACT_INK.y0;
 const COMPACT_INK_CX = COMPACT_W * 0.5;
@@ -4041,9 +4042,9 @@ export class KuroCatEngine {
     const reach = Math.max(0, Math.min(1, this.compactMouseReach));
     // Pointer activity nudges the mouse sideways, but the drift is clamped so
     // the mouse can NEVER cross to the right of the keyboard in viewer space:
-    //   deck left edge   = COMPACT_KB.cx - COMPACT_KB.w / 2 = 58 - 40 = 18
-    //   mouse right edge = COMPACT_MOUSE.cx + w/2 + |drift| = 10 + 6 + 1 = 17
-    // 17 < 18 even in the worst case, so the white mouse stays visibly on the
+    //   deck left edge   = COMPACT_KB.cx - COMPACT_KB.w / 2 = 56 - 40 = 16
+    //   mouse right edge = COMPACT_MOUSE.cx + w/2 + |drift| = 8 + 6 + 1 = 15
+    // 15 < 16 even in the worst case, so the white mouse stays visibly on the
     // LEFT at all times (typing, pointer drift, left paw reaching for it).
     const mouseDriftX = pointerActive
       ? Math.max(-1, Math.min(1, (this.cursorRelX - 0.5) * 2.6))
@@ -4060,9 +4061,9 @@ export class KuroCatEngine {
     const headCx = COMPACT_HEAD.cx + gazeX * 1.2;
     const headCy = COMPACT_HEAD.cy + headBob;
 
-    // 1) Keyboard deck (right; its left edge starts at x=18).
+    // 1) Keyboard deck (right; its left edge starts at x=16).
     this.drawCompactKeyboard(ctx, COMPACT_KB.cx, COMPACT_KB.cy, COMPACT_KB.w, COMPACT_KB.h);
-    // 2) Mouse on the LEFT (centre x=10, right edge x=16), drawn behind the
+    // 2) Mouse on the LEFT (centre x=8, right edge x=14; +1 drift = 15), drawn behind the
     //    cat's right paw (viewer's left) that may rest on it. VIEWER-SPACE: the cat
     //    faces the viewer, so its own left side is the viewer's left — mouse
     //    left, keyboard right, mirroring the desktop scene.
@@ -4543,13 +4544,14 @@ export class KuroCatEngine {
       const kh = rowSpan * rowH - gap;
       if (kw <= 0.6 || kh <= 0.6) continue;
 
-      let topColor = '#f8f8f5';
+      // Keep the compact deck in sync with the 3D keycap atlas palette.
+      let topColor = '#f7f5ef';
       if (key.accent === 'red') {
-        topColor = '#d92b2b';
+        topColor = '#e0443c';
       } else if (key.accent === 'orange') {
-        topColor = '#f4a524';
+        topColor = '#f59b2e';
       } else if (key.accent === 'mod') {
-        topColor = '#efefeb';
+        topColor = '#d7d7d1';
       }
 
       ctx.fillStyle = topColor;
@@ -5934,6 +5936,41 @@ export class KuroCatEngine {
     }
   }
 
+  /**
+   * Simplified Apple-logo silhouette (bitten body + leaf) for the 2D Magic Mouse.
+   * `size` is the nominal width in canvas units.
+   */
+  private drawAppleMark(ctx: CanvasRenderingContext2D, cx: number, cy: number, size: number): void {
+    const k = size / 100;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(k, k);
+    ctx.fillStyle = 'rgba(176, 176, 172, 0.88)'; // light grey #c8c8c4 family, semi-transparent but legible
+    ctx.beginPath();
+    ctx.moveTo(0, -30);
+    ctx.bezierCurveTo(-13, -38, -31, -31, -39, -15);
+    ctx.bezierCurveTo(-49, 5, -40, 32, -21, 40);
+    ctx.bezierCurveTo(-11, 45, -4, 39, 4, 40);
+    ctx.bezierCurveTo(12, 41, 17, 47, 27, 43);
+    ctx.bezierCurveTo(40, 39, 47, 26, 46, 12);
+    // Bite: concave notch in the upper-right edge.
+    ctx.bezierCurveTo(45, 3, 35, -1, 31, 6);
+    ctx.bezierCurveTo(35, -5, 41, -13, 39, -19);
+    ctx.bezierCurveTo(37, -26, 31, -30, 24, -30);
+    ctx.bezierCurveTo(16, -30, 10, -26, 4, -28);
+    ctx.bezierCurveTo(2, -29, 1, -30, 0, -30);
+    ctx.closePath();
+    ctx.fill();
+    // Leaf
+    ctx.beginPath();
+    ctx.moveTo(3, -31);
+    ctx.bezierCurveTo(5, -45, 17, -53, 28, -50);
+    ctx.bezierCurveTo(24, -38, 14, -33, 3, -31);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
   private drawMiniMouse(ctx: CanvasRenderingContext2D): void {
     const mx = this.mouseBaseX + this.mouseOffsetX;
     const my = this.mouseBaseY + this.mouseOffsetY + this.deskHopY * 1.35;
@@ -6048,6 +6085,9 @@ export class KuroCatEngine {
     ctx.lineWidth = 1.0;
     ctx.stroke();
 
+    // Apple logo just below the centre of the touch surface (Magic Mouse signature).
+    this.drawAppleMark(ctx, 0, 2.5, 22);
+
     ctx.restore(); // end mouse clip
 
     // Outer silhouette: soft grey edge instead of the old near-black rim.
@@ -6108,8 +6148,8 @@ export class KuroCatEngine {
       const y = -innerH / 2 + screenRowTop * rowH + gap * 0.5 + press * 2.0;
       const h = rSpan * rowH - gap - 0.8;
 
-      let topColor = '#f8f8f5';
-      let sideColor = '#d0d2cc';
+      let topColor = '#f7f5ef';
+      let sideColor = '#d8d5cb';
       if (press > 0.14) {
         topColor = this.customSkin
           ? this.customSkin.accentColor
@@ -6129,15 +6169,15 @@ export class KuroCatEngine {
         topColor = pickerAccentTop;
         sideColor = pickerAccentSide;
       } else if (key.accent === 'orange') {
-        topColor = '#f4a524';
-        sideColor = '#c27a10';
+        topColor = '#f59b2e';
+        sideColor = '#c4741a';
       } else if (key.accent === 'red') {
         // Keychron K3 Max signature accent: ESC + Enter keycaps.
-        topColor = '#d92b2b';
-        sideColor = '#a81c1c';
+        topColor = '#e0443c';
+        sideColor = '#b83630';
       } else if (key.accent === 'mod') {
-        topColor = '#efefeb';
-        sideColor = '#c7c9c3';
+        topColor = '#d7d7d1';
+        sideColor = '#bdbdb7';
       }
 
       // When overdrawing an animated key onto the cached base, paint the inner keybed strip behind it
@@ -6175,15 +6215,15 @@ export class KuroCatEngine {
         const isWideWord = legend.length >= 3;
         const fontSize = is108
           ? isWideWord
-            ? 5.0
-            : legend.length === 2
-              ? 5.8
-              : 7.2
-          : isWideWord
             ? 5.6
             : legend.length === 2
               ? 6.4
-              : 7.8;
+              : 8.0
+          : isWideWord
+            ? 6.2
+            : legend.length === 2
+              ? 7.1
+              : 8.6;
         targetCtx.save();
         targetCtx.translate(x + w * 0.5, y + (h - 0.9) * 0.50);
         if (isCatFacing) {
